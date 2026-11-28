@@ -1,2 +1,178 @@
 # execution-fabric-bootstrap
-Zero-dependency bootstrap for securely acquiring Execution Fabric from private GitHub repositories.
+
+Zero-dependency bootstrap for securely acquiring a private
+[Execution Fabric](https://github.com/tcjj3/ExecutionFabric) checkout with a
+GitHub App.
+
+This repository is intentionally **public and secret-free**. Its purpose is to
+solve the bootstrap boundary:
+
+```text
+fresh trusted EF Core
+        |
+        | public bootstrap code
+        v
+GitHub App private key (local only)
+        |
+        v
+repo-scoped installation token
+        |
+        v
+private ExecutionFabric repository
+```
+
+`execution-fabric-bootstrap` is **not** the Execution Fabric runtime and is not
+a general worker credential broker.
+
+## Security model
+
+The bootstrap host is a trusted EF Core / credential-broker candidate.
+
+The GitHub App private key:
+
+- stays on that trusted host;
+- must never be committed to this repository;
+- must never be copied to ordinary EF workers;
+- is used only to sign a short-lived App JWT.
+
+The installation token requested by `bootstrap.py` is narrowed to:
+
+```text
+one repository
+contents: read
+```
+
+The token is passed to Git through a temporary `GIT_ASKPASS` helper, is never
+embedded in the Git remote URL, and is revoked after the clone attempt. GitHub
+installation tokens also expire automatically.
+
+See `SECURITY.md` for the complete boundary.
+
+## Requirements
+
+A fresh Linux host only needs:
+
+```text
+python3
+openssl
+git
+ca-certificates
+```
+
+For Debian/Ubuntu:
+
+```bash
+apt-get update
+apt-get install -y python3 openssl git ca-certificates
+```
+
+No Python packages are required.
+
+## Bootstrap a fresh trusted EF Core
+
+### 1. Acquire this public bootstrap repository
+
+No private GitHub credential is required:
+
+```bash
+git clone https://github.com/tcjj3/execution-fabric-bootstrap.git
+cd execution-fabric-bootstrap
+```
+
+Alternatively, fetch only `bootstrap.py` from the public repository.
+
+### 2. Transfer the GitHub App private key
+
+From a trusted administration machine, copy the `.pem` file to the new EF Core
+using your existing secure host-access path, for example SCP.
+
+On the EF Core:
+
+```bash
+install -d -m 700 ~/.config/execution-fabric/secrets
+install -m 600 /path/to/downloaded-app-key.pem \
+  ~/.config/execution-fabric/secrets/github-app.pem
+```
+
+The bootstrap fails closed if this private key is group- or world-readable.
+
+### 3. Run the bootstrap
+
+GitHub recommends the App **Client ID** as the JWT issuer; the App ID is also
+accepted.
+
+```bash
+python3 bootstrap.py \
+  --issuer YOUR_GITHUB_APP_CLIENT_ID_OR_APP_ID \
+  --installation-id YOUR_INSTALLATION_ID \
+  --key ~/.config/execution-fabric/secrets/github-app.pem \
+  --repo tcjj3/ExecutionFabric \
+  --dest ~/ExecutionFabric
+```
+
+Success looks like:
+
+```text
+Execution Fabric bootstrap: PASS
+repository=tcjj3/ExecutionFabric
+permissions=contents:read
+token_expires_at=...
+destination=/.../ExecutionFabric
+```
+
+The token itself is never printed.
+
+### 4. Verify the resulting checkout
+
+```bash
+cd ~/ExecutionFabric
+git remote -v
+git status
+```
+
+The remote must remain a clean HTTPS URL:
+
+```text
+https://github.com/tcjj3/ExecutionFabric.git
+```
+
+No installation token should appear in `.git/config`.
+
+## Optional branch or tag
+
+To bootstrap a particular branch or tag:
+
+```bash
+python3 bootstrap.py \
+  --issuer YOUR_ISSUER \
+  --installation-id YOUR_INSTALLATION_ID \
+  --key ~/.config/execution-fabric/secrets/github-app.pem \
+  --repo tcjj3/ExecutionFabric \
+  --dest ~/ExecutionFabric \
+  --ref main
+```
+
+## Tests
+
+The test suite uses only the Python standard library and performs no live
+GitHub operations:
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+## What this repository deliberately does not do
+
+It does not:
+
+- store GitHub credentials;
+- distribute the GitHub App private key;
+- authenticate ordinary EF workers;
+- expose a network credential-broker endpoint;
+- grant repository write access;
+- provision servers;
+- replace Execution Fabric's managed-plane secret broker.
+
+Once a trusted EF Core has been bootstrapped, worker repository access should
+be delivered by the managed credential broker using worker identity, policy,
+run/lease/fencing context, and short-lived repository-scoped credentials.
