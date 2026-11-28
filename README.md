@@ -176,3 +176,60 @@ It does not:
 Once a trusted EF Core has been bootstrapped, worker repository access should
 be delivered by the managed credential broker using worker identity, policy,
 run/lease/fencing context, and short-lived repository-scoped credentials.
+
+
+## Ordinary worker: broker-mediated private Git access
+
+An ordinary worker does **not** receive the GitHub App private key. It uses
+`worker_git.py` from this public repository and an EF worker enrollment token.
+
+The broker URL must use HTTPS. For a private/self-signed broker certificate,
+copy only the public certificate to the worker and pass it with `--ca-file`.
+
+A worker operation is bound to the current EF run lease:
+
+```text
+worker token
++ run_id
++ lease_id
++ fencing_token
++ exact repository declared by run.source
+        |
+        v
+EF Core credential broker
+        |
+        v
+single-repository contents:read GitHub token
+```
+
+Example read-only probe:
+
+```bash
+python3 worker_git.py \
+  --broker https://EF_CORE_HOST:9443 \
+  --ca-file ~/ef-broker.crt \
+  --worker-token-file ~/.config/execution-fabric/worker-token \
+  --run-id RUN_ID \
+  --lease-id LEASE_ID \
+  --fencing-token FENCING_TOKEN \
+  --repo tcjj3/ExecutionFabric \
+  ls-remote
+```
+
+Example clone:
+
+```bash
+python3 worker_git.py \
+  --broker https://EF_CORE_HOST:9443 \
+  --ca-file ~/ef-broker.crt \
+  --worker-token-file ~/.config/execution-fabric/worker-token \
+  --run-id RUN_ID \
+  --lease-id LEASE_ID \
+  --fencing-token FENCING_TOKEN \
+  --repo tcjj3/ExecutionFabric \
+  clone --dest ~/ExecutionFabric
+```
+
+The GitHub token is delivered only in the HTTPS response, used through a
+temporary `GIT_ASKPASS` helper, and actively revoked through the broker in a
+`finally` path after the Git operation. It is not persisted in the Git remote.
