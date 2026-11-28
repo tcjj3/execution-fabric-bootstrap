@@ -19,3 +19,7 @@ htmlcov/
 .vscode/
 .idea/
 .DS_Store
+
+# EF worker identity / lease smoke material
+worker-token
+lease.json
