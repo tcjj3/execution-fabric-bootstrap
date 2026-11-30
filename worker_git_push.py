@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -109,6 +110,15 @@ def _nearest_origin_ancestor(repo: Path, source_commit: str) -> str | None:
     return None if best is None else best[1]
 
 
+_GRANT_ID_RE = re.compile(r"^gwg_[A-Za-z0-9_-]+$")
+
+
+def _bundle_ref(grant_id: str) -> str:
+    if not _GRANT_ID_RE.fullmatch(grant_id):
+        raise WorkerGitPushError("grant_id is not a canonical EF write grant id")
+    return f"refs/ef-write/{grant_id}"
+
+
 def create_exact_bundle(
     *,
     repo: Path,
@@ -116,8 +126,7 @@ def create_exact_bundle(
     source_commit: str,
     destination: Path,
 ) -> None:
-    safe_id = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in grant_id)
-    temp_ref = f"refs/ef-write/{safe_id}"
+    temp_ref = _bundle_ref(grant_id)
     updated = _git(repo, "update-ref", temp_ref, source_commit)
     if updated.returncode != 0:
         raise WorkerGitPushError(f"failed to create temporary bundle ref: {updated.stderr[-2000:]}")
