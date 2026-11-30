@@ -298,8 +298,12 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit("--lease-seconds must be in 1..86400")
     try:
         if not args.loop:
-            run_once(args)
-            return 0
+            try:
+                run_once(args)
+                return 0
+            except Exception as exc:
+                print(f"EF worker agent: FAIL: {exc}", file=sys.stderr)
+                return 1
         while True:
             try:
                 did_work = run_once(args)
