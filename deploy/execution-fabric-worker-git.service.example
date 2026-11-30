@@ -1,0 +1,28 @@
+[Unit]
+Description=Execution Fabric Git Worker Agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=__WORKER_USER__
+Group=__WORKER_GROUP__
+WorkingDirectory=__BOOTSTRAP_DIR__
+ExecStart=/usr/bin/python3 __BOOTSTRAP_DIR__/worker_agent.py \
+  --broker __BROKER_URL__ \
+  --ca-file __BROKER_CA__ \
+  --worker-token-file __WORKER_TOKEN_FILE__ \
+  --dest-root __DEST_ROOT__ \
+  --lease-seconds 900 \
+  --loop \
+  --idle-sleep 10
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=__DEST_ROOT__
+
+[Install]
+WantedBy=multi-user.target
