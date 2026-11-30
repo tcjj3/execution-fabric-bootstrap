@@ -233,3 +233,45 @@ python3 worker_git.py \
 The GitHub token is delivered only in the HTTPS response, used through a
 temporary `GIT_ASKPASS` helper, and actively revoked through the broker in a
 `finally` path after the Git operation. It is not persisted in the Git remote.
+
+
+## Automatic worker mode
+
+For steady-state operation, use `worker_agent.py` instead of manually passing
+`run_id`, `lease_id`, and `fencing_token`.
+
+The worker authenticates with its long-lived **EF enrollment token**, claims a
+queued Git materialization task from the Core, receives a repository-scoped
+GitHub credential, fetches the requested revision, reports completion, and
+revokes the GitHub credential.
+
+One-shot:
+
+```bash
+python3 worker_agent.py \
+  --broker https://EF_CORE:9443 \
+  --ca-file ~/.config/execution-fabric/broker/broker.crt \
+  --worker-token-file ~/.config/execution-fabric/worker-token \
+  --dest-root ~/ef-sources
+```
+
+Long-running pull worker:
+
+```bash
+python3 worker_agent.py \
+  --broker https://EF_CORE:9443 \
+  --ca-file ~/.config/execution-fabric/broker/broker.crt \
+  --worker-token-file ~/.config/execution-fabric/worker-token \
+  --dest-root ~/ef-sources \
+  --loop \
+  --idle-sleep 10
+```
+
+A systemd template is provided at:
+
+```text
+deploy/execution-fabric-worker-git.service.example
+```
+
+The worker still never receives the GitHub App private key, a personal PAT, or
+a personal GitHub SSH key.
