@@ -275,3 +275,25 @@ deploy/execution-fabric-worker-git.service.example
 
 The worker still never receives the GitHub App private key, a personal PAT, or
 a personal GitHub SSH key.
+
+
+## Canonical deployment runbooks
+
+For future rebuilds, use the runbooks instead of reconstructing commands from
+chat history:
+
+- [New Worker deployment](docs/NEW_WORKER_RUNBOOK.md) — fresh ordinary worker,
+  handoff archive, pull-only networking, systemd installation, validation and
+  multi-repository behavior.
+- [Worker systemd install](docs/SYSTEMD_WORKER_INSTALL.md) — lower-level worker
+  installer reference.
+- Fresh or additional trusted Core deployments are documented in the private
+  ExecutionFabric repository at `docs/SECOND_CORE_RUNBOOK.md`.
+
+The intended runtime direction is always:
+
+```text
+worker ---> trusted EF Core:9443/tcp
+```
+
+The Core does not require SSH access to workers.
