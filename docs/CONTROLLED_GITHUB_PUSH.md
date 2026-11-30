@@ -99,6 +99,16 @@ final push result
 
 A GitHub `contents:write` token never crosses to the worker.
 
+## Approval window and operation lease
+
+The human grant normally expires after 300 seconds. The dedicated write
+operation lease defaults to 900 seconds and is only a fencing lifetime for a
+push that starts while the grant is still valid.
+
+The longer lease does not extend approval: after `grant_expires_at`, the Core
+will refuse to consume an unused grant even if the worker still holds the write
+run lease.
+
 ## Failure behavior
 
 A repo/commit/ref mismatch is rejected before grant consumption.
