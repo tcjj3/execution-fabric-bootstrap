@@ -75,7 +75,10 @@ Before uploading anything, the client verifies:
 - the grant is one-shot;
 - force and delete semantics are false.
 
-It creates a temporary single-head bundle under `refs/ef-write/...`.
+It creates a temporary single-head bundle at exactly
+`refs/ef-write/<grant_id>`. Non-canonical grant IDs are rejected rather than
+rewritten, so the uploaded bundle is cryptographically tied to the same
+one-shot approval metadata the Core will consume.
 
 ## What crosses the network
 
