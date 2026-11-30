@@ -130,8 +130,10 @@ class WorkerGitPushTests(unittest.TestCase):
                 ["git", "bundle", "list-heads", str(bundle)],
                 text=True,
             ).strip().splitlines()
-            self.assertEqual(len(out), 1)
-            self.assertTrue(out[0].startswith(sha + " refs/ef-write/"))
+            self.assertEqual(
+                out,
+                [sha + " refs/ef-write/gwg_test"],
+            )
 
     def test_upload_sends_frozen_metadata_but_never_worker_token_in_url(self):
         binding = {
