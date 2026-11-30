@@ -297,3 +297,23 @@ worker ---> trusted EF Core:9443/tcp
 ```
 
 The Core does not require SSH access to workers.
+
+
+## Controlled GitHub write-back
+
+The public worker client also supports a human-approved, one-shot write path:
+
+```bash
+python3 worker_git_push.py \
+  --broker https://EF_CORE:9443 \
+  --ca-file ~/.config/execution-fabric/broker/broker.crt \
+  --worker-token-file ~/.config/execution-fabric/broker/worker-token \
+  --grant-id gwg_... \
+  --repo-path /path/to/local/repository
+```
+
+The worker never receives the GitHub Write App token. The Core verifies the
+frozen grant and Git bundle, performs the exact SHA -> exact branch push, and
+revokes the write credential.
+
+See [Controlled GitHub push](docs/CONTROLLED_GITHUB_PUSH.md).
