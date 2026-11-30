@@ -41,3 +41,22 @@ One-time inputs on the worker are:
 
 After that, run/lease/fencing and GitHub repository credentials are obtained
 dynamically from the Core over HTTPS.
+
+
+## Install directly from a Core handoff archive
+
+If the Core prepared a worker handoff archive, the worker can install itself in
+one command:
+
+```bash
+bash deploy/install_worker_from_handoff.sh \
+  --archive /root/racknerd-f6a64b.tar.gz \
+  --broker https://142.44.137.105:9443 \
+  --user root \
+  --bootstrap-dir /root/execution-fabric-bootstrap \
+  --dest-root /root/ef-sources
+```
+
+The script extracts only the EF worker token and broker certificate into the
+worker configuration directory, applies restrictive file modes, and installs
+the pull worker systemd service. No inbound SSH from the Core is involved.
