@@ -24,7 +24,7 @@ def claim_write(
     context,
     worker_token: str,
     grant_id: str,
-    lease_seconds: int = 300,
+    lease_seconds: int = 900,
 ) -> dict:
     payload = worker_git._post_json(
         worker_git._broker_url(broker, "/v1/github/write/claim"),
@@ -208,7 +208,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--worker-token-file", required=True, type=Path)
     parser.add_argument("--grant-id", required=True)
     parser.add_argument("--repo-path", required=True, type=Path)
-    parser.add_argument("--lease-seconds", type=int, default=300)
+    parser.add_argument("--lease-seconds", type=int, default=900)
     return parser.parse_args(argv)
 
 
