@@ -22,3 +22,22 @@ sudo bash deploy/install_worker_agent.sh \
 
 The worker service needs only the EF enrollment token and broker CA/public
 certificate. It never stores the GitHub App private key.
+
+
+## Network direction
+
+This worker is pull-based. It only needs outbound HTTPS access to the EF Core
+broker, normally TCP/9443.
+
+The EF Core does not need SSH access to this worker. Keep worker TCP/22 under
+the operator's existing administration allowlist; do not add the Core merely
+for Execution Fabric operation.
+
+One-time inputs on the worker are:
+
+- EF worker enrollment token (secret, mode 0600);
+- broker CA/public certificate;
+- this public bootstrap repository.
+
+After that, run/lease/fencing and GitHub repository credentials are obtained
+dynamically from the Core over HTTPS.
