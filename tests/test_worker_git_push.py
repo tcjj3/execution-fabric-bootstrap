@@ -107,6 +107,14 @@ class WorkerGitPushTests(unittest.TestCase):
                     repo, "tcjj3/ExecutionFabric", "b" * 40
                 )
 
+    def test_bundle_ref_rejects_noncanonical_grant_id(self):
+        with self.assertRaises(worker_git_push.WorkerGitPushError):
+            worker_git_push._bundle_ref("gwg_bad/ref")
+        self.assertEqual(
+            worker_git_push._bundle_ref("gwg_AbC-123_x"),
+            "refs/ef-write/gwg_AbC-123_x",
+        )
+
     def test_bundle_contains_only_approved_source_ref(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
