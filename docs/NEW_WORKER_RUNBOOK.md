@@ -261,3 +261,22 @@ Validation task completes                        [ ]
 Git origin is clean HTTPS                        [ ]
 No GitHub credential in .git/config              [ ]
 ```
+
+If this worker will also participate in human-approved controlled writes, verify
+the public push client is present before starting any short-lived write grant:
+
+```bash
+cd /path/to/execution-fabric-bootstrap
+git pull --ff-only
+test -f worker_git_push.py
+python3 -m py_compile worker_git_push.py
+```
+
+The presence of `worker_git_push.py` does not itself grant GitHub write
+authority. The client still requires a Core-side one-shot grant bound to the
+exact worker/repository/commit/ref.
+
+For host directories bind-mounted into a containerized Open Terminal, create
+any linked Git worktree that the host EF Worker will use from the **host**
+namespace. Container-created linked worktrees may contain absolute gitdir
+pointers that the host cannot resolve.
