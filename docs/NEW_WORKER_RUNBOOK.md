@@ -3,6 +3,12 @@
 This is the canonical path for adding a fresh ordinary Execution Fabric Git
 worker without needing the original chat history.
 
+
+If an AI agent is taking over from another platform/account, read
+`docs/AI_OPERATOR_START_HERE.md` first. It distinguishes ordinary-worker
+procedures from trusted-Core/App policy and points current production Core
+questions to the private ExecutionFabric authority profile.
+
 The worker is pull-based. It does **not** need the GitHub App private key, a
 personal PAT, a GitHub SSH key, or inbound SSH access from the Core.
 
