@@ -23,6 +23,25 @@ The worker needs only:
 - the local Git checkout containing the approved commit;
 - the grant ID shown by the human approval CLI.
 
+## Worker deployment preflight
+
+Before the human creates the short-lived grant, make sure the worker is running
+the current public bootstrap client:
+
+```bash
+cd /path/to/execution-fabric-bootstrap
+git pull --ff-only
+test -f worker_git_push.py
+python3 -m py_compile worker_git_push.py
+```
+
+Do this before the grant TTL starts. A missing/stale client should be fixed
+first rather than consuming a human approval window.
+
+If the repository is shared between a containerized Open Terminal and the host,
+remember that Git linked worktrees store absolute gitdir paths. A worktree that
+will be passed to the **host** EF worker must be created from the host namespace.
+
 ## Human approval on the Core
 
 Example:
@@ -117,6 +136,12 @@ Once the Core consumes the grant, any token issuance, bundle verification or
 push failure burns that grant. A new human approval is required.
 
 A non-fast-forward push fails. The Core does not retry with force.
+
+
+An expected-negative replay with an already consumed grant should return
+`403 / forbidden`. When testing this interactively over SSH, avoid leaving
+`set -euo pipefail` enabled in the parent shell; the expected non-zero client
+exit can terminate the SSH shell and look like a transport failure.
 
 ## Security rationale
 
