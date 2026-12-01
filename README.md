@@ -351,3 +351,7 @@ frozen grant and Git bundle, performs the exact SHA -> exact branch push, and
 revokes the write credential.
 
 See [Controlled GitHub push](docs/CONTROLLED_GITHUB_PUSH.md).
+
+Before creating a short-lived human write grant, update this public bootstrap
+checkout and verify `worker_git_push.py` is present. This prevents deployment
+drift from consuming the approval window before the worker reaches the broker.
