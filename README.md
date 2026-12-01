@@ -138,6 +138,40 @@ https://github.com/tcjj3/ExecutionFabric.git
 
 No installation token should appear in `.git/config`.
 
+
+
+## Refresh an existing private checkout
+
+Do not run a plain `git pull` against a private checkout whose origin is a
+clean HTTPS URL. The remote intentionally contains no persistent credential, so
+Git will prompt for a GitHub username/password and a cancelled fetch can leave
+`origin/main` stale while later commands misleadingly report "up to date".
+
+Use the public refresh helper instead:
+
+```bash
+python3 refresh_checkout.py \
+  --issuer YOUR_READ_APP_ID_OR_CLIENT_ID \
+  --installation-id YOUR_READ_INSTALLATION_ID \
+  --key ~/.config/execution-fabric/secrets/github-app.pem \
+  --repo tcjj3/ExecutionFabric \
+  --checkout ~/ExecutionFabric-prod \
+  --ref main
+```
+
+The helper fails closed unless:
+
+- the checkout is a Git working tree;
+- the working tree is clean;
+- the current branch exactly matches `--ref`;
+- `origin` is the expected credential-free GitHub HTTPS URL.
+
+It requests a single-repository `contents:read` installation token, passes it
+to `git fetch` only through transient `GIT_ASKPASS`, disables terminal
+credential prompts, fast-forwards with `git merge --ff-only`, verifies the
+resulting HEAD, and revokes the token afterwards. The token is never written
+into `.git/config` or the remote URL.
+
 ## Optional branch or tag
 
 To bootstrap a particular branch or tag:
