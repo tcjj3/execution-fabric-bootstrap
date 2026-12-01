@@ -7,6 +7,11 @@ The worker still never receives a GitHub write credential. It uploads a Git
 bundle to the trusted EF Core, which performs the exact GitHub push with the
 separate Write App.
 
+
+For current production Core/App IDs, repository scopes and host paths, do not
+infer values from worker examples. Use the private
+`ExecutionFabric/docs/PRODUCTION_GIT_AUTHORITY_PROFILE.yaml`.
+
 ## Preconditions
 
 The trusted Core must already have:
