@@ -7,6 +7,11 @@ GitHub App.
 This repository is intentionally **public and secret-free**. Its purpose is to
 solve the bootstrap boundary:
 
+> **AI / operator handoff:** if operating without chat history, start with
+> [docs/AI_OPERATOR_START_HERE.md](docs/AI_OPERATOR_START_HERE.md). For current
+> trusted-Core production IDs/paths/repository scopes, that document directs
+> the operator to the private ExecutionFabric production profile.
+
 ```text
 fresh trusted EF Core
         |
@@ -315,6 +320,9 @@ a personal GitHub SSH key.
 
 For future rebuilds, use the runbooks instead of reconstructing commands from
 chat history:
+
+- [AI / Operator start here](docs/AI_OPERATOR_START_HERE.md) — role selection,
+  source-of-truth routing and security invariants for cross-platform handoff.
 
 - [New Worker deployment](docs/NEW_WORKER_RUNBOOK.md) — fresh ordinary worker,
   handoff archive, pull-only networking, systemd installation, validation and
