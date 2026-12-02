@@ -114,6 +114,144 @@ class WorkerAgentTests(unittest.TestCase):
         self.assertEqual(parsed["execution_id"], "iex-1")
         self.assertEqual(parsed["entrypoint"], "main.py")
 
+    def test_validate_repository_script_spec(self):
+        spec = {
+            "protocol_version": "0.1",
+            "execution_id": "iex-script-1",
+            "source_repository": "tcjj3/ai-infra-foundation",
+            "source_commit": "a" * 40,
+            "runner_profile": "repository_script",
+            "entrypoint": "aif",
+            "args": ["preflight"],
+            "cwd": ".",
+            "network_mode": "none",
+            "timeout_seconds": 60,
+            "selector": {},
+            "requirements_path": None,
+            "artifacts": [],
+            "environment": {},
+            "max_output_chars": 1000,
+            "max_artifacts": 5,
+            "max_artifact_bytes": 1024,
+            "max_total_artifact_bytes": 4096,
+            "metadata": {},
+        }
+        raw = json.dumps(
+            spec,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        lease = {
+            "request": {
+                "payload": {
+                    "handler": "interactive_execute",
+                    "spec": spec,
+                    "spec_sha256": hashlib.sha256(raw).hexdigest(),
+                }
+            }
+        }
+        parsed = worker_agent._validate_interactive_spec(
+            lease,
+            "tcjj3/ai-infra-foundation",
+            "a" * 40,
+        )
+        self.assertEqual(parsed["runner_profile"], "repository_script")
+        self.assertEqual(parsed["entrypoint"], "aif")
+        self.assertEqual(parsed["args"], ["preflight"])
+
+        spec["requirements_path"] = "requirements.txt"
+        raw = json.dumps(
+            spec,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        lease["request"]["payload"]["spec_sha256"] = hashlib.sha256(raw).hexdigest()
+        with self.assertRaisesRegex(
+            worker_agent.WorkerAgentError,
+            "does not accept requirements_path",
+        ):
+            worker_agent._validate_interactive_spec(
+                lease,
+                "tcjj3/ai-infra-foundation",
+                "a" * 40,
+            )
+
+    def test_repository_script_executes_exact_entrypoint_without_shell_string(self):
+        spec = {
+            "protocol_version": "0.1",
+            "execution_id": "iex-script-2",
+            "source_repository": "tcjj3/ai-infra-foundation",
+            "source_commit": "a" * 40,
+            "runner_profile": "repository_script",
+            "entrypoint": "aif",
+            "args": ["preflight"],
+            "cwd": ".",
+            "network_mode": "none",
+            "timeout_seconds": 60,
+            "selector": {},
+            "requirements_path": None,
+            "artifacts": [],
+            "environment": {},
+            "max_output_chars": 1000,
+            "max_artifacts": 5,
+            "max_artifact_bytes": 1024,
+            "max_total_artifact_bytes": 4096,
+            "metadata": {},
+        }
+        raw = json.dumps(
+            spec,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        lease = {
+            "request": {
+                "payload": {
+                    "handler": "interactive_execute",
+                    "spec": spec,
+                    "spec_sha256": hashlib.sha256(raw).hexdigest(),
+                }
+            }
+        }
+        args = argparse.Namespace(
+            allow_interactive_exec=True,
+            allow_interactive_network=False,
+            allow_python_deps=False,
+            exec_spool_root=None,
+        )
+
+        captured = {}
+
+        def export_snapshot(_repo, workspace):
+            workspace.mkdir(parents=True, exist_ok=False)
+            script = workspace / "aif"
+            script.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+            script.chmod(0o755)
+
+        def run_sandbox(**kwargs):
+            captured["argv"] = kwargs["argv"]
+            return 0, False, "ok", ""
+
+        with tempfile.TemporaryDirectory() as temp, \
+             patch("worker_agent.shutil.which", return_value="/usr/bin/bwrap"), \
+             patch("worker_agent._export_tracked_snapshot", side_effect=export_snapshot), \
+             patch("worker_agent._run_sandbox", side_effect=run_sandbox):
+            receipt = worker_agent._execute_interactive(
+                args=args,
+                lease=lease,
+                repository="tcjj3/ai-infra-foundation",
+                revision="a" * 40,
+                destination=Path(temp),
+                commit="a" * 40,
+            )
+
+        self.assertEqual(captured["argv"], ["/workspace/aif", "preflight"])
+        self.assertEqual(receipt["status"], "succeeded")
+        self.assertEqual(receipt["runner_profile"], "repository_script")
+
+
     def test_validate_interactive_spec_rejects_reserved_env(self):
         spec = {
             "protocol_version": "0.1",
