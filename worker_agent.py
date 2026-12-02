@@ -113,9 +113,22 @@ def _source_from_lease(lease: dict) -> tuple[str, str]:
 
 def _handler_from_lease(lease: dict) -> str:
     try:
-        payload = lease["request"]["payload"]
+        request = lease["request"]
     except (KeyError, TypeError) as exc:
-        raise WorkerAgentError("lease does not contain request.payload") from exc
+        raise WorkerAgentError("lease does not contain request") from exc
+    if not isinstance(request, dict):
+        raise WorkerAgentError("lease request must be an object")
+
+    # Backward compatibility for the original Git materialization worker:
+    # historical leases may omit payload entirely. Only that legacy shape is
+    # inferred. Interactive execution is never inferred from missing fields.
+    if "payload" not in request:
+        source = request.get("source")
+        if isinstance(source, dict) and source.get("kind") == "git":
+            return "source_materialize"
+        raise WorkerAgentError("lease does not contain request.payload")
+
+    payload = request["payload"]
     if not isinstance(payload, dict):
         raise WorkerAgentError("request.payload must be an object")
     handler = payload.get("handler")
