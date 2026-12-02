@@ -78,11 +78,15 @@ def _post_json(
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")
         try:
-            error = json.loads(detail).get("error", "http_error")
+            payload = json.loads(detail)
+            error = payload.get("error", "http_error")
+            safe_detail = payload.get("detail")
         except json.JSONDecodeError:
             error = "http_error"
+            safe_detail = None
+        suffix = f"/{safe_detail}" if isinstance(safe_detail, str) and safe_detail else ""
         raise WorkerGitError(
-            f"credential broker request failed ({exc.code}): {error}"
+            f"credential broker request failed ({exc.code}): {error}{suffix}"
         ) from exc
     except urllib.error.URLError as exc:
         raise WorkerGitError(
