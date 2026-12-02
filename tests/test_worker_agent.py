@@ -44,6 +44,30 @@ class WorkerAgentTests(unittest.TestCase):
                 )
             )
 
+    def test_renew_posts_live_lease_binding(self):
+        lease = {
+            "run_id": "run1",
+            "lease_id": "lease1",
+            "fencing_token": 7,
+        }
+        with patch(
+            "worker_agent.worker_git._post_json",
+            return_value={"renewed": True},
+        ) as posted:
+            self.assertTrue(
+                worker_agent.renew(
+                    broker="https://core:9443",
+                    context=object(),
+                    worker_token="token",
+                    lease=lease,
+                    seconds=900,
+                )
+            )
+        self.assertEqual(posted.call_args.kwargs["value"]["run_id"], "run1")
+        self.assertEqual(posted.call_args.kwargs["value"]["lease_id"], "lease1")
+        self.assertEqual(posted.call_args.kwargs["value"]["fencing_token"], 7)
+        self.assertEqual(posted.call_args.kwargs["value"]["seconds"], 900)
+
 
     def test_validate_interactive_spec_binds_exact_commit_and_hash(self):
         spec = {
