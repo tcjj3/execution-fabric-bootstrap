@@ -1,9 +1,11 @@
+import io
 import json
 import os
 import ssl
 import stat
 import subprocess
 import tempfile
+import urllib.error
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -72,6 +74,40 @@ class WorkerGitTests(unittest.TestCase):
         self.assertNotIn("worker-secret", seen["url"])
         self.assertEqual(seen["authorization"], "Bearer worker-secret")
         self.assertEqual(seen["body"]["repository"], "tcjj3/ExecutionFabric")
+
+    def test_broker_safe_detail_is_reported_without_payload(self):
+        body = json.dumps(
+            {
+                "error": "invalid_request",
+                "detail": "invalid_value",
+                "secret": "must-not-appear",
+            }
+        ).encode("utf-8")
+
+        def opener(_request, timeout, context):
+            raise urllib.error.HTTPError(
+                "https://core.example:9443/v1/github/credentials",
+                400,
+                "Bad Request",
+                hdrs=None,
+                fp=io.BytesIO(body),
+            )
+
+        with patch("worker_git.urllib.request.urlopen", side_effect=opener):
+            with self.assertRaisesRegex(
+                worker_git.WorkerGitError,
+                r"invalid_request/invalid_value$",
+            ) as exc:
+                worker_git.request_credential(
+                    broker="https://core.example:9443",
+                    context=ssl.create_default_context(),
+                    worker_token="worker-secret",
+                    run_id="run",
+                    lease_id="lease",
+                    fencing_token=4,
+                    repository="tcjj3/OpenExplorationRuntime",
+                )
+        self.assertNotIn("must-not-appear", str(exc.exception))
 
     def test_git_token_stays_out_of_argv(self):
         seen = {}
