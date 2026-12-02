@@ -10,7 +10,8 @@ Usage:
     --broker https://142.44.137.105:9443 \
     --ca-file /root/.config/execution-fabric/broker/broker.crt \
     --worker-token-file /root/.config/execution-fabric/broker/worker-token \
-    --dest-root /root/ef-sources
+    --dest-root /root/ef-sources \
+    --allow-interactive-exec
 EOF
 }
 
@@ -24,6 +25,9 @@ DEST_ROOT=""
 LEASE_SECONDS="900"
 IDLE_SLEEP="10"
 UNIT_NAME="execution-fabric-worker-git.service"
+ALLOW_INTERACTIVE_EXEC=0
+ALLOW_INTERACTIVE_NETWORK=0
+ALLOW_PYTHON_DEPS=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -37,6 +41,9 @@ while [[ $# -gt 0 ]]; do
     --lease-seconds) LEASE_SECONDS="$2"; shift 2 ;;
     --idle-sleep) IDLE_SLEEP="$2"; shift 2 ;;
     --unit-name) UNIT_NAME="$2"; shift 2 ;;
+    --allow-interactive-exec) ALLOW_INTERACTIVE_EXEC=1; shift ;;
+    --allow-interactive-network) ALLOW_INTERACTIVE_NETWORK=1; shift ;;
+    --allow-python-deps) ALLOW_PYTHON_DEPS=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "unknown argument: $1" >&2; usage >&2; exit 2 ;;
   esac
@@ -63,11 +70,37 @@ case "$BROKER" in
   *) echo "--broker must use https://" >&2; exit 2 ;;
 esac
 
+if [[ "$ALLOW_INTERACTIVE_NETWORK" -eq 1 || "$ALLOW_PYTHON_DEPS" -eq 1 ]]; then
+  [[ "$ALLOW_INTERACTIVE_EXEC" -eq 1 ]] || {
+    echo "--allow-interactive-network/--allow-python-deps require --allow-interactive-exec" >&2
+    exit 2
+  }
+fi
+
+if [[ "$ALLOW_INTERACTIVE_EXEC" -eq 1 ]]; then
+  command -v bwrap >/dev/null || {
+    echo "bubblewrap (bwrap) is required for interactive execution" >&2
+    exit 2
+  }
+fi
+
+if [[ "$ALLOW_PYTHON_DEPS" -eq 1 ]]; then
+  /usr/bin/python3 -m venv --help >/dev/null 2>&1 || {
+    echo "python3-venv/ensurepip support is required for --allow-python-deps" >&2
+    exit 2
+  }
+fi
+
 install -d -m 700 -o "$USER_NAME" -g "$GROUP_NAME" "$DEST_ROOT"
 
 UNIT_PATH="/etc/systemd/system/$UNIT_NAME"
 TMP="$(mktemp)"
 trap 'rm -f "$TMP"' EXIT
+
+EXTRA_AGENT_ARGS=""
+[[ "$ALLOW_INTERACTIVE_EXEC" -eq 1 ]] && EXTRA_AGENT_ARGS+=" --allow-interactive-exec"
+[[ "$ALLOW_INTERACTIVE_NETWORK" -eq 1 ]] && EXTRA_AGENT_ARGS+=" --allow-interactive-network"
+[[ "$ALLOW_PYTHON_DEPS" -eq 1 ]] && EXTRA_AGENT_ARGS+=" --allow-python-deps"
 
 cat > "$TMP" <<EOF
 [Unit]
@@ -87,7 +120,7 @@ ExecStart=/usr/bin/python3 $BOOTSTRAP_DIR/worker_agent.py \
   --dest-root $DEST_ROOT \
   --lease-seconds $LEASE_SECONDS \
   --loop \
-  --idle-sleep $IDLE_SLEEP
+  --idle-sleep $IDLE_SLEEP$EXTRA_AGENT_ARGS
 Restart=always
 RestartSec=5
 NoNewPrivileges=true
@@ -117,3 +150,6 @@ echo "WORKER SYSTEMD: PASS"
 echo "unit=$UNIT_NAME"
 echo "broker=$BROKER"
 echo "dest_root=$DEST_ROOT"
+echo "interactive_exec_enabled=$ALLOW_INTERACTIVE_EXEC"
+echo "interactive_network_enabled=$ALLOW_INTERACTIVE_NETWORK"
+echo "python_deps_enabled=$ALLOW_PYTHON_DEPS"
