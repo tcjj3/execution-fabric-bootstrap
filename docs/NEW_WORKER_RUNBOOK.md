@@ -286,3 +286,25 @@ For host directories bind-mounted into a containerized Open Terminal, create
 any linked Git worktree that the host EF Worker will use from the **host**
 namespace. Container-created linked worktrees may contain absolute gitdir
 pointers that the host cannot resolve.
+
+
+## Optional: interactive execution capability
+
+A new ordinary worker does not automatically execute experiments.
+
+To make the resource eligible for Interactive Execution:
+
+1. install `bubblewrap`;
+2. optionally install `python3-venv` when dependency installation is desired;
+3. reinstall the worker service with `--allow-interactive-exec`;
+4. add `--allow-interactive-network` only when real network experiments are
+   intentionally allowed;
+5. add `--allow-python-deps` only when declared Python dependency installation
+   is intentionally allowed;
+6. add the exact resource ID to trusted Core Interactive Execution mailbox
+   policy.
+
+The GitHub execution request must still select that exact `resource_id`.
+Labels alone are not accepted by the mailbox policy.
+
+Read `docs/INTERACTIVE_EXECUTION_WORKER.md` before enabling this capability.
