@@ -60,3 +60,36 @@ bash deploy/install_worker_from_handoff.sh \
 The script extracts only the EF worker token and broker certificate into the
 worker configuration directory, applies restrictive file modes, and installs
 the pull worker systemd service. No inbound SSH from the Core is involved.
+
+
+## Interactive execution opt-in
+
+Install Bubblewrap first:
+
+~~~bash
+apt-get update
+apt-get install -y bubblewrap python3-venv
+~~~
+
+Then add:
+
+~~~text
+--allow-interactive-exec
+~~~
+
+to the installer command.
+
+Optional and independent:
+
+~~~text
+--allow-interactive-network
+--allow-python-deps
+~~~
+
+The installer fails closed if the extra flags are used without
+`--allow-interactive-exec`. Interactive execution continues to use the same
+worker enrollment token and outbound worker -> Core broker path. It does not
+require inbound Core SSH and does not place GitHub App credentials on the
+worker.
+
+See `docs/INTERACTIVE_EXECUTION_WORKER.md`.
