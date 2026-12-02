@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path, PurePosixPath
 
@@ -47,6 +48,82 @@ def claim(
     if not isinstance(lease, dict):
         raise WorkerAgentError("broker returned an invalid lease")
     return lease
+
+
+def renew(
+    *,
+    broker: str,
+    context,
+    worker_token: str,
+    lease: dict,
+    seconds: int,
+) -> bool:
+    payload = worker_git._post_json(
+        worker_git._broker_url(broker, "/v1/worker/renew"),
+        worker_token=worker_token,
+        value={
+            "run_id": lease["run_id"],
+            "lease_id": lease["lease_id"],
+            "fencing_token": lease["fencing_token"],
+            "seconds": seconds,
+        },
+        context=context,
+    )
+    return payload.get("renewed") is True
+
+
+class _LeaseRenewer:
+    def __init__(
+        self,
+        *,
+        broker: str,
+        context,
+        worker_token: str,
+        lease: dict,
+        lease_seconds: int,
+    ) -> None:
+        self.broker = broker
+        self.context = context
+        self.worker_token = worker_token
+        self.lease = lease
+        self.lease_seconds = int(lease_seconds)
+        self.interval = max(5.0, min(60.0, self.lease_seconds / 3.0))
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self.error: Exception | None = None
+
+    def start(self) -> None:
+        self._thread = threading.Thread(
+            target=self._run,
+            name=f"ef-lease-renewer-{self.lease.get('run_id', 'unknown')}",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=max(1.0, min(5.0, self.interval)))
+
+    def _run(self) -> None:
+        while not self._stop.wait(self.interval):
+            try:
+                ok = renew(
+                    broker=self.broker,
+                    context=self.context,
+                    worker_token=self.worker_token,
+                    lease=self.lease,
+                    seconds=self.lease_seconds,
+                )
+                if not ok:
+                    raise WorkerAgentError("broker rejected lease renewal")
+            except Exception as exc:
+                self.error = exc
+                print(
+                    f"WARNING: execution lease renewal failed: {exc}",
+                    file=sys.stderr,
+                )
+                return
 
 
 def complete(
@@ -793,6 +870,14 @@ def run_once(args: argparse.Namespace) -> bool:
 
     credential = None
     handler = "unknown"
+    renewer = _LeaseRenewer(
+        broker=args.broker,
+        context=context,
+        worker_token=worker_token,
+        lease=lease,
+        lease_seconds=args.lease_seconds,
+    )
+    renewer.start()
     try:
         handler = _handler_from_lease(lease)
         if handler not in {"source_materialize", "interactive_execute"}:
@@ -844,6 +929,7 @@ def run_once(args: argparse.Namespace) -> bool:
                 "interactive_execution": interactive,
             }
 
+        renewer.stop()
         if not complete(
             broker=args.broker,
             context=context,
@@ -869,6 +955,7 @@ def run_once(args: argparse.Namespace) -> bool:
             )
         return True
     except Exception as exc:
+        renewer.stop()
         try:
             fail(
                 broker=args.broker,
@@ -885,6 +972,7 @@ def run_once(args: argparse.Namespace) -> bool:
             pass
         raise
     finally:
+        renewer.stop()
         if credential is not None:
             try:
                 worker_git.revoke_credential(
