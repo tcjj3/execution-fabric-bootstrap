@@ -96,7 +96,7 @@ class WorkerGitTests(unittest.TestCase):
         with patch("worker_git.urllib.request.urlopen", side_effect=opener):
             with self.assertRaisesRegex(
                 worker_git.WorkerGitError,
-                r"invalid_request/invalid_value$",
+                r"\[github_credentials\].*invalid_request/invalid_value$",
             ) as exc:
                 worker_git.request_credential(
                     broker="https://core.example:9443",
@@ -108,6 +108,26 @@ class WorkerGitTests(unittest.TestCase):
                     repository="tcjj3/OpenExplorationRuntime",
                 )
         self.assertNotIn("must-not-appear", str(exc.exception))
+
+    def test_broker_operation_labels_are_non_secret(self):
+        self.assertEqual(
+            worker_git._broker_operation(
+                "https://core.example:9443/v1/github/credentials"
+            ),
+            "github_credentials",
+        )
+        self.assertEqual(
+            worker_git._broker_operation(
+                "https://core.example:9443/v1/worker/complete"
+            ),
+            "worker_complete",
+        )
+        self.assertEqual(
+            worker_git._broker_operation(
+                "https://core.example:9443/v1/unknown?token=secret"
+            ),
+            "broker_request",
+        )
 
     def test_git_token_stays_out_of_argv(self):
         seen = {}
