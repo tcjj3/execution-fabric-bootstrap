@@ -364,7 +364,7 @@ def _validate_interactive_spec(lease: dict, repository: str, revision: str) -> d
             "interactive execution requires exact source commit matching lease revision"
         )
     runner = spec.get("runner_profile")
-    if runner not in {"python", "pytest"}:
+    if runner not in {"python", "pytest", "repository_script"}:
         raise WorkerAgentError("unsupported interactive runner_profile")
     spec["entrypoint"] = _relative_path(
         str(spec.get("entrypoint") or ""),
@@ -389,6 +389,10 @@ def _validate_interactive_spec(lease: dict, repository: str, revision: str) -> d
 
     requirements = spec.get("requirements_path")
     if requirements not in {None, ""}:
+        if runner == "repository_script":
+            raise WorkerAgentError(
+                "repository_script does not accept requirements_path"
+            )
         spec["requirements_path"] = _relative_path(str(requirements))
     else:
         spec["requirements_path"] = None
@@ -791,16 +795,32 @@ def _execute_interactive(
         )
         if spec["runner_profile"] == "python" and not entrypoint.is_file():
             raise WorkerAgentError("interactive Python entrypoint is missing")
-        if spec["runner_profile"] == "pytest" and spec["entrypoint"] != "." and not entrypoint.exists():
+        if (
+            spec["runner_profile"] == "pytest"
+            and spec["entrypoint"] != "."
+            and not entrypoint.exists()
+        ):
             raise WorkerAgentError("interactive pytest entrypoint is missing")
+        if spec["runner_profile"] == "repository_script":
+            if not entrypoint.is_file():
+                raise WorkerAgentError(
+                    "interactive repository_script entrypoint is missing"
+                )
+            if not (entrypoint.stat().st_mode & 0o111):
+                raise WorkerAgentError(
+                    "interactive repository_script entrypoint is not executable"
+                )
 
-        python = _prepare_python_runtime(
-            spec=spec,
-            workspace=workspace,
-            bwrap=bwrap,
-            network_enabled=network_enabled,
-            allow_python_deps=getattr(args, "allow_python_deps", False),
-        )
+        if spec["runner_profile"] in {"python", "pytest"}:
+            python = _prepare_python_runtime(
+                spec=spec,
+                workspace=workspace,
+                bwrap=bwrap,
+                network_enabled=network_enabled,
+                allow_python_deps=getattr(args, "allow_python_deps", False),
+            )
+        else:
+            python = None
 
         if spec["runner_profile"] == "python":
             argv = [
@@ -808,9 +828,18 @@ def _execute_interactive(
                 f"/workspace/{spec['entrypoint']}",
                 *spec["args"],
             ]
-        else:
-            target = "." if spec["entrypoint"] == "." else f"/workspace/{spec['entrypoint']}"
+        elif spec["runner_profile"] == "pytest":
+            target = (
+                "."
+                if spec["entrypoint"] == "."
+                else f"/workspace/{spec['entrypoint']}"
+            )
             argv = [python, "-m", "pytest", target, *spec["args"]]
+        else:
+            argv = [
+                f"/workspace/{spec['entrypoint']}",
+                *spec["args"],
+            ]
 
         returncode, timed_out, stdout, stderr = _run_sandbox(
             bwrap=bwrap,
