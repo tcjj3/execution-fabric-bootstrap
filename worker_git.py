@@ -52,6 +52,19 @@ def _ssl_context(ca_file: Path | None) -> ssl.SSLContext:
     return ssl.create_default_context(cafile=str(ca_file))
 
 
+def _broker_operation(url: str) -> str:
+    path = urllib.parse.urlparse(url).path
+    mapping = {
+        "/v1/worker/claim": "worker_claim",
+        "/v1/worker/renew": "worker_renew",
+        "/v1/worker/complete": "worker_complete",
+        "/v1/worker/fail": "worker_fail",
+        "/v1/github/credentials": "github_credentials",
+        "/v1/github/credentials/revoke": "github_credentials_revoke",
+    }
+    return mapping.get(path, "broker_request")
+
+
 def _post_json(
     url: str,
     *,
@@ -85,8 +98,10 @@ def _post_json(
             error = "http_error"
             safe_detail = None
         suffix = f"/{safe_detail}" if isinstance(safe_detail, str) and safe_detail else ""
+        operation = _broker_operation(url)
         raise WorkerGitError(
-            f"credential broker request failed ({exc.code}): {error}{suffix}"
+            f"broker request failed [{operation}] ({exc.code}): "
+            f"{error}{suffix}"
         ) from exc
     except urllib.error.URLError as exc:
         raise WorkerGitError(
