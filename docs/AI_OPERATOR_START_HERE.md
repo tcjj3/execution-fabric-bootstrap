@@ -47,6 +47,18 @@ local source
 It must not receive GitHub App private keys, PATs, GitHub SSH private keys,
 deploy keys or long-lived installation tokens.
 
+### Worker participating in Interactive Execution
+
+Read:
+
+~~~text
+docs/INTERACTIVE_EXECUTION_WORKER.md
+~~~
+
+Interactive execution is disabled by default. Enabling it does not grant raw shell or GitHub write authority. The worker still receives only its EF enrollment token, broker CA and public bootstrap code.
+
+The private ExecutionFabric production profile is authoritative for whether a particular resource is actually enabled for interactive execution.
+
 ### Worker performing an approved controlled write
 
 Read:

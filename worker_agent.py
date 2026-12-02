@@ -2,18 +2,30 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
 import json
+import os
+import platform
+import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import worker_git
 
 
 class WorkerAgentError(RuntimeError):
     pass
+
+
+_EXEC_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_HEX_RE = re.compile(r"^[0-9a-fA-F]+$")
+_ENV_KEY_RE = re.compile(r"^[A-Z_][A-Z0-9_]{0,63}$")
 
 
 def claim(
@@ -92,11 +104,37 @@ def _source_from_lease(lease: dict) -> tuple[str, str]:
         raise WorkerAgentError("worker agent only handles source.kind=git")
     repository = source.get("repository")
     revision = source.get("revision") or "main"
-    if not isinstance(repository, str) or "/" not in repository:
+    if not isinstance(repository, str) or not _REPO_RE.fullmatch(repository):
         raise WorkerAgentError("lease Git source has invalid repository")
     if not isinstance(revision, str) or not revision:
         raise WorkerAgentError("lease Git source has invalid revision")
     return repository, revision
+
+
+def _handler_from_lease(lease: dict) -> str:
+    try:
+        request = lease["request"]
+    except (KeyError, TypeError) as exc:
+        raise WorkerAgentError("lease does not contain request") from exc
+    if not isinstance(request, dict):
+        raise WorkerAgentError("lease request must be an object")
+
+    # Backward compatibility for the original Git materialization worker:
+    # historical leases may omit payload entirely. Only that legacy shape is
+    # inferred. Interactive execution is never inferred from missing fields.
+    if "payload" not in request:
+        source = request.get("source")
+        if isinstance(source, dict) and source.get("kind") == "git":
+            return "source_materialize"
+        raise WorkerAgentError("lease does not contain request.payload")
+
+    payload = request["payload"]
+    if not isinstance(payload, dict):
+        raise WorkerAgentError("request.payload must be an object")
+    handler = payload.get("handler")
+    if not isinstance(handler, str) or not handler:
+        raise WorkerAgentError("request payload has no handler")
+    return handler
 
 
 def _safe_destination(root: Path, repository: str) -> Path:
@@ -188,6 +226,558 @@ def _git_materialize(
         raise
 
 
+def _relative_path(value: str, *, allow_dot: bool = False) -> str:
+    value = value.replace("\\", "/").strip()
+    if allow_dot and value in {"", "."}:
+        return "."
+    path = PurePosixPath(value)
+    if path.is_absolute() or not path.parts:
+        raise WorkerAgentError("interactive execution path must be relative")
+    if any(part in {"", ".", "..", ".git"} for part in path.parts):
+        raise WorkerAgentError("interactive execution path has forbidden component")
+    return path.as_posix()
+
+
+def _artifact_pattern(value: str) -> str:
+    value = value.replace("\\", "/").strip()
+    if not value or value.startswith("/"):
+        raise WorkerAgentError("artifact pattern must be relative")
+    parts = value.split("/")
+    if any(part in {"", ".", "..", ".git"} for part in parts):
+        raise WorkerAgentError("artifact pattern has forbidden component")
+    return value
+
+
+def _validate_interactive_spec(lease: dict, repository: str, revision: str) -> dict:
+    try:
+        payload = lease["request"]["payload"]
+        spec = payload["spec"]
+        expected_sha = payload["spec_sha256"]
+    except (KeyError, TypeError) as exc:
+        raise WorkerAgentError(
+            "interactive_execute lease is missing spec/spec_sha256"
+        ) from exc
+    if not isinstance(spec, dict) or not isinstance(expected_sha, str):
+        raise WorkerAgentError("interactive execution spec is malformed")
+
+    canonical = json.dumps(
+        spec,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    actual_sha = hashlib.sha256(canonical).hexdigest()
+    if actual_sha != expected_sha:
+        raise WorkerAgentError("interactive execution spec_sha256 mismatch")
+
+    if spec.get("protocol_version") != "0.1":
+        raise WorkerAgentError("unsupported interactive execution protocol version")
+    execution_id = spec.get("execution_id")
+    if not isinstance(execution_id, str) or not _EXEC_ID_RE.fullmatch(execution_id):
+        raise WorkerAgentError("invalid interactive execution_id")
+    if spec.get("source_repository") != repository:
+        raise WorkerAgentError("interactive execution source repository mismatch")
+    source_commit = str(spec.get("source_commit") or "").lower()
+    if (
+        len(source_commit) not in {40, 64}
+        or not _HEX_RE.fullmatch(source_commit)
+        or source_commit != revision.lower()
+    ):
+        raise WorkerAgentError(
+            "interactive execution requires exact source commit matching lease revision"
+        )
+    runner = spec.get("runner_profile")
+    if runner not in {"python", "pytest"}:
+        raise WorkerAgentError("unsupported interactive runner_profile")
+    spec["entrypoint"] = _relative_path(
+        str(spec.get("entrypoint") or ""),
+        allow_dot=runner == "pytest",
+    )
+    spec["cwd"] = _relative_path(str(spec.get("cwd", ".")), allow_dot=True)
+    network_mode = spec.get("network_mode", "none")
+    if network_mode not in {"none", "system_default"}:
+        raise WorkerAgentError("unsupported interactive network_mode")
+    timeout = int(spec.get("timeout_seconds", 300))
+    if timeout <= 0 or timeout > 7200:
+        raise WorkerAgentError("interactive timeout_seconds must be in 1..7200")
+    spec["timeout_seconds"] = timeout
+
+    args = spec.get("args") or []
+    if not isinstance(args, list) or len(args) > 64:
+        raise WorkerAgentError("interactive args must be a list of <=64 values")
+    spec["args"] = [str(item) for item in args]
+    for item in spec["args"]:
+        if "\x00" in item or len(item) > 4096:
+            raise WorkerAgentError("interactive argument is invalid")
+
+    requirements = spec.get("requirements_path")
+    if requirements not in {None, ""}:
+        spec["requirements_path"] = _relative_path(str(requirements))
+    else:
+        spec["requirements_path"] = None
+
+    artifacts = spec.get("artifacts") or []
+    if not isinstance(artifacts, list) or len(artifacts) > 64:
+        raise WorkerAgentError("interactive artifacts must contain <=64 patterns")
+    spec["artifacts"] = list(
+        dict.fromkeys(_artifact_pattern(str(item)) for item in artifacts)
+    )
+
+    environment = spec.get("environment") or {}
+    if not isinstance(environment, dict) or len(environment) > 64:
+        raise WorkerAgentError("interactive environment must be an object")
+    clean_env = {}
+    for key, value in environment.items():
+        key = str(key)
+        value = str(value)
+        if not _ENV_KEY_RE.fullmatch(key):
+            raise WorkerAgentError(f"invalid interactive environment key: {key!r}")
+        if key.startswith(("EF_", "GITHUB_", "AWS_", "AZURE_", "GOOGLE_")):
+            raise WorkerAgentError(
+                f"reserved interactive environment namespace: {key!r}"
+            )
+        if "\x00" in value or len(value) > 8192:
+            raise WorkerAgentError("interactive environment value is invalid")
+        clean_env[key] = value
+    spec["environment"] = clean_env
+
+    for name, default, low, high in (
+        ("max_output_chars", 100000, 1, 500000),
+        ("max_artifacts", 20, 1, 100),
+        ("max_artifact_bytes", 262144, 1, 4 * 1024 * 1024),
+        ("max_total_artifact_bytes", 1048576, 1, 16 * 1024 * 1024),
+    ):
+        value = int(spec.get(name, default))
+        if value < low or value > high:
+            raise WorkerAgentError(f"interactive {name} is outside allowed range")
+        spec[name] = value
+    if spec["max_total_artifact_bytes"] < spec["max_artifact_bytes"]:
+        raise WorkerAgentError(
+            "max_total_artifact_bytes must be >= max_artifact_bytes"
+        )
+    return spec
+
+
+def _export_tracked_snapshot(repo: Path, workspace: Path) -> None:
+    workspace.mkdir(parents=True, exist_ok=False)
+    prefix = str(workspace.resolve()) + os.sep
+    proc = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(repo),
+            "checkout-index",
+            "--all",
+            "--force",
+            f"--prefix={prefix}",
+        ],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise WorkerAgentError(
+            "unable to export tracked source snapshot: "
+            + (proc.stderr or proc.stdout)[-3000:]
+        )
+
+
+def _sandbox_read_paths() -> list[Path]:
+    candidates = [
+        Path("/usr"),
+        Path("/bin"),
+        Path("/lib"),
+        Path("/lib64"),
+        Path("/etc/ld.so.cache"),
+        Path("/etc/ssl/certs"),
+        Path("/etc/resolv.conf"),
+        Path("/etc/hosts"),
+        Path("/etc/nsswitch.conf"),
+        Path("/etc/localtime"),
+        Path("/etc/passwd"),
+        Path("/etc/group"),
+    ]
+    return [path for path in candidates if path.exists()]
+
+
+def _sandbox_command(
+    *,
+    bwrap: str,
+    workspace: Path,
+    cwd: str,
+    argv: list[str],
+    environment: dict[str, str],
+    network_enabled: bool,
+) -> list[str]:
+    command = [
+        bwrap,
+        "--die-with-parent",
+        "--new-session",
+        "--unshare-all",
+    ]
+    if network_enabled:
+        command.append("--share-net")
+    command.extend(
+        [
+            "--dir",
+            "/home",
+            "--dir",
+            "/root",
+            "--dir",
+            "/tmp",
+            "--dir",
+            "/run",
+            "--dir",
+            "/var",
+            "--dir",
+            "/var/tmp",
+            "--dir",
+            "/etc",
+            "--dir",
+            "/workspace",
+            "--proc",
+            "/proc",
+            "--dev",
+            "/dev",
+            "--clearenv",
+            "--setenv",
+            "PATH",
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            "--setenv",
+            "LANG",
+            "C.UTF-8",
+            "--setenv",
+            "LC_ALL",
+            "C.UTF-8",
+            "--setenv",
+            "HOME",
+            "/tmp/ef-home",
+            "--setenv",
+            "TMPDIR",
+            "/tmp",
+            "--setenv",
+            "PYTHONDONTWRITEBYTECODE",
+            "1",
+            "--setenv",
+            "PYTHONUNBUFFERED",
+            "1",
+            "--dir",
+            "/tmp/ef-home",
+        ]
+    )
+
+    created_dirs = {
+        "/home",
+        "/root",
+        "/tmp",
+        "/run",
+        "/var",
+        "/var/tmp",
+        "/etc",
+        "/workspace",
+    }
+    bound_targets: set[str] = set()
+
+    def ensure_parents(target: Path) -> None:
+        current = Path(target.anchor)
+        for part in target.parts[1:-1]:
+            current = current / part
+            value = str(current)
+            if value not in created_dirs:
+                command.extend(["--dir", value])
+                created_dirs.add(value)
+
+    for path in _sandbox_read_paths():
+        resolved = path.resolve(strict=True)
+        target = str(path)
+        if target in bound_targets:
+            continue
+        ensure_parents(Path(target))
+        command.extend(["--ro-bind", str(resolved), target])
+        bound_targets.add(target)
+
+    command.extend(["--bind", str(workspace.resolve()), "/workspace"])
+    for key, value in sorted(environment.items()):
+        command.extend(["--setenv", key, value])
+
+    sandbox_cwd = "/workspace" if cwd == "." else f"/workspace/{cwd}"
+    command.extend(["--chdir", sandbox_cwd, "--", *argv])
+    return command
+
+
+def _run_sandbox(
+    *,
+    bwrap: str,
+    workspace: Path,
+    cwd: str,
+    argv: list[str],
+    environment: dict[str, str],
+    network_enabled: bool,
+    timeout_seconds: int,
+) -> tuple[int | None, bool, str, str]:
+    command = _sandbox_command(
+        bwrap=bwrap,
+        workspace=workspace,
+        cwd=cwd,
+        argv=argv,
+        environment=environment,
+        network_enabled=network_enabled,
+    )
+    try:
+        proc = subprocess.run(
+            command,
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=timeout_seconds,
+            env={
+                "PATH": os.environ.get(
+                    "PATH",
+                    "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                ),
+                "LANG": "C.UTF-8",
+                "LC_ALL": "C.UTF-8",
+                "HOME": "/nonexistent",
+                "TMPDIR": "/tmp",
+            },
+        )
+    except subprocess.TimeoutExpired as exc:
+        stdout = (
+            exc.stdout.decode("utf-8", errors="replace")
+            if isinstance(exc.stdout, bytes)
+            else (exc.stdout or "")
+        )
+        stderr = (
+            exc.stderr.decode("utf-8", errors="replace")
+            if isinstance(exc.stderr, bytes)
+            else (exc.stderr or "")
+        )
+        return None, True, stdout, stderr
+    return proc.returncode, False, proc.stdout or "", proc.stderr or ""
+
+
+def _prepare_python_runtime(
+    *,
+    spec: dict,
+    workspace: Path,
+    bwrap: str,
+    network_enabled: bool,
+    allow_python_deps: bool,
+) -> str:
+    requirements = spec.get("requirements_path")
+    if requirements is None:
+        return "/usr/bin/python3"
+
+    if not allow_python_deps:
+        raise WorkerAgentError(
+            "interactive requirements_path requires --allow-python-deps"
+        )
+    requirements_path = workspace / str(requirements)
+    if not requirements_path.is_file():
+        raise WorkerAgentError("interactive requirements_path is missing")
+
+    code, timed_out, stdout, stderr = _run_sandbox(
+        bwrap=bwrap,
+        workspace=workspace,
+        cwd=".",
+        argv=["/usr/bin/python3", "-m", "venv", "/workspace/.ef-venv"],
+        environment={},
+        network_enabled=False,
+        timeout_seconds=min(spec["timeout_seconds"], 300),
+    )
+    if timed_out or code != 0:
+        raise WorkerAgentError(
+            "interactive Python venv creation failed: "
+            + (stderr or stdout)[-3000:]
+        )
+
+    code, timed_out, stdout, stderr = _run_sandbox(
+        bwrap=bwrap,
+        workspace=workspace,
+        cwd=".",
+        argv=[
+            "/workspace/.ef-venv/bin/python",
+            "-m",
+            "pip",
+            "install",
+            "--disable-pip-version-check",
+            "--no-input",
+            "-r",
+            f"/workspace/{requirements}",
+        ],
+        environment={},
+        network_enabled=network_enabled,
+        timeout_seconds=min(spec["timeout_seconds"], 1800),
+    )
+    if timed_out or code != 0:
+        raise WorkerAgentError(
+            "interactive Python dependency installation failed: "
+            + (stderr or stdout)[-4000:]
+        )
+    return "/workspace/.ef-venv/bin/python"
+
+
+def _collect_artifacts(workspace: Path, spec: dict) -> list[dict]:
+    records: list[dict] = []
+    seen: set[Path] = set()
+    total = 0
+
+    for pattern in spec["artifacts"]:
+        for path in sorted(workspace.glob(pattern)):
+            try:
+                resolved = path.resolve(strict=True)
+                resolved.relative_to(workspace.resolve())
+            except (OSError, ValueError):
+                continue
+            if resolved in seen or not resolved.is_file() or resolved.is_symlink():
+                continue
+            relative = resolved.relative_to(workspace.resolve())
+            if ".git" in relative.parts or ".ef-venv" in relative.parts:
+                continue
+            size = resolved.stat().st_size
+            if size > spec["max_artifact_bytes"]:
+                continue
+            if total + size > spec["max_total_artifact_bytes"]:
+                continue
+            if len(records) >= spec["max_artifacts"]:
+                return records
+            data = resolved.read_bytes()
+            records.append(
+                {
+                    "path": relative.as_posix(),
+                    "sha256": hashlib.sha256(data).hexdigest(),
+                    "size_bytes": len(data),
+                    "encoding": "base64",
+                    "content_base64": base64.b64encode(data).decode("ascii"),
+                }
+            )
+            seen.add(resolved)
+            total += len(data)
+    return records
+
+
+def _interactive_receipt_hash(value: dict) -> str:
+    payload = dict(value)
+    payload["evidence_sha256"] = None
+    canonical = json.dumps(
+        payload,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def _execute_interactive(
+    *,
+    args: argparse.Namespace,
+    lease: dict,
+    repository: str,
+    revision: str,
+    destination: Path,
+    commit: str,
+) -> dict:
+    if not getattr(args, "allow_interactive_exec", False):
+        raise WorkerAgentError(
+            "interactive_execute is disabled on this worker; "
+            "restart with --allow-interactive-exec"
+        )
+    bwrap = shutil.which("bwrap")
+    if bwrap is None:
+        raise WorkerAgentError("bubblewrap (bwrap) is required for interactive execution")
+
+    spec = _validate_interactive_spec(lease, repository, revision)
+    if commit.lower() != spec["source_commit"].lower():
+        raise WorkerAgentError("materialized commit does not match interactive source_commit")
+
+    network_enabled = spec["network_mode"] == "system_default"
+    if network_enabled and not getattr(args, "allow_interactive_network", False):
+        raise WorkerAgentError(
+            "interactive system_default network requires --allow-interactive-network"
+        )
+
+    with tempfile.TemporaryDirectory(
+        prefix=f"ef-interactive-{spec['execution_id']}-",
+        dir=str(getattr(args, "exec_spool_root", None) or tempfile.gettempdir()),
+    ) as temp_dir:
+        workspace = Path(temp_dir) / "workspace"
+        _export_tracked_snapshot(destination, workspace)
+
+        cwd_path = workspace if spec["cwd"] == "." else workspace / spec["cwd"]
+        if not cwd_path.is_dir():
+            raise WorkerAgentError("interactive cwd is missing from source snapshot")
+
+        entrypoint = (
+            workspace
+            if spec["entrypoint"] == "."
+            else workspace / spec["entrypoint"]
+        )
+        if spec["runner_profile"] == "python" and not entrypoint.is_file():
+            raise WorkerAgentError("interactive Python entrypoint is missing")
+        if spec["runner_profile"] == "pytest" and spec["entrypoint"] != "." and not entrypoint.exists():
+            raise WorkerAgentError("interactive pytest entrypoint is missing")
+
+        python = _prepare_python_runtime(
+            spec=spec,
+            workspace=workspace,
+            bwrap=bwrap,
+            network_enabled=network_enabled,
+            allow_python_deps=getattr(args, "allow_python_deps", False),
+        )
+
+        if spec["runner_profile"] == "python":
+            argv = [
+                python,
+                f"/workspace/{spec['entrypoint']}",
+                *spec["args"],
+            ]
+        else:
+            target = "." if spec["entrypoint"] == "." else f"/workspace/{spec['entrypoint']}"
+            argv = [python, "-m", "pytest", target, *spec["args"]]
+
+        returncode, timed_out, stdout, stderr = _run_sandbox(
+            bwrap=bwrap,
+            workspace=workspace,
+            cwd=spec["cwd"],
+            argv=argv,
+            environment=spec["environment"],
+            network_enabled=network_enabled,
+            timeout_seconds=spec["timeout_seconds"],
+        )
+
+        cap = spec["max_output_chars"]
+        status = (
+            "timed_out"
+            if timed_out
+            else ("succeeded" if returncode == 0 else "failed")
+        )
+        receipt = {
+            "protocol_version": "0.1",
+            "execution_id": spec["execution_id"],
+            "status": status,
+            "source_repository": repository,
+            "source_commit": commit.lower(),
+            "runner_profile": spec["runner_profile"],
+            "network_mode": spec["network_mode"],
+            "returncode": returncode,
+            "timed_out": timed_out,
+            "stdout": stdout[-cap:],
+            "stderr": stderr[-cap:],
+            "output_truncated": len(stdout) > cap or len(stderr) > cap,
+            "artifacts": _collect_artifacts(workspace, spec),
+            "environment": {
+                "worker_python": sys.version.split()[0],
+                "platform": platform.platform(),
+                "sandbox": "bubblewrap",
+                "dependency_install": spec["requirements_path"] is not None,
+            },
+            "evidence_sha256": None,
+            "error": None,
+        }
+        receipt["evidence_sha256"] = _interactive_receipt_hash(receipt)
+        return receipt
+
+
 def run_once(args: argparse.Namespace) -> bool:
     context = worker_git._ssl_context(args.ca_file)
     worker_token = worker_git._read_secret_file(args.worker_token_file.expanduser())
@@ -202,7 +792,12 @@ def run_once(args: argparse.Namespace) -> bool:
         return False
 
     credential = None
+    handler = "unknown"
     try:
+        handler = _handler_from_lease(lease)
+        if handler not in {"source_materialize", "interactive_execute"}:
+            raise WorkerAgentError(f"unsupported worker handler: {handler}")
+
         repository, revision = _source_from_lease(lease)
         destination = _safe_destination(args.dest_root.expanduser(), repository)
         credential = worker_git.request_credential(
@@ -221,14 +816,34 @@ def run_once(args: argparse.Namespace) -> bool:
             username=str(credential["username"]),
             password=str(credential["password"]),
         )
-        receipt = {
-            "status": "succeeded",
-            "operation": "git_materialize",
-            "repository": repository,
-            "revision": revision,
-            "commit": commit,
-            "path": str(destination),
-        }
+
+        if handler == "source_materialize":
+            receipt = {
+                "status": "succeeded",
+                "operation": "git_materialize",
+                "repository": repository,
+                "revision": revision,
+                "commit": commit,
+                "path": str(destination),
+            }
+        else:
+            interactive = _execute_interactive(
+                args=args,
+                lease=lease,
+                repository=repository,
+                revision=revision,
+                destination=destination,
+                commit=commit,
+            )
+            receipt = {
+                "status": interactive["status"],
+                "operation": "interactive_execute",
+                "repository": repository,
+                "revision": revision,
+                "commit": commit,
+                "interactive_execution": interactive,
+            }
+
         if not complete(
             broker=args.broker,
             context=context,
@@ -239,10 +854,19 @@ def run_once(args: argparse.Namespace) -> bool:
             raise WorkerAgentError("broker rejected run completion")
         print("EF worker agent: PASS")
         print(f"run_id={lease['run_id']}")
+        print(f"operation={receipt['operation']}")
         print(f"repository={repository}")
         print(f"revision={revision}")
         print(f"commit={commit}")
-        print(f"destination={destination}")
+        if handler == "source_materialize":
+            print(f"destination={destination}")
+        else:
+            print(f"execution_id={receipt['interactive_execution']['execution_id']}")
+            print(f"execution_status={receipt['interactive_execution']['status']}")
+            print(
+                "evidence_sha256="
+                f"{receipt['interactive_execution']['evidence_sha256']}"
+            )
         return True
     except Exception as exc:
         try:
@@ -251,7 +875,10 @@ def run_once(args: argparse.Namespace) -> bool:
                 context=context,
                 worker_token=worker_token,
                 lease=lease,
-                failure={"stage": "git_materialize", "error": str(exc)[-1000:]},
+                failure={
+                    "stage": handler,
+                    "error": str(exc)[-1000:],
+                },
                 requeue=args.requeue_on_failure,
             )
         except Exception:
@@ -279,7 +906,10 @@ def run_once(args: argparse.Namespace) -> bool:
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Poll EF Core, claim Git source tasks, and materialize them safely."
+        description=(
+            "Poll EF Core, claim Git source tasks, materialize them safely, "
+            "and optionally execute bounded interactive experiments."
+        )
     )
     parser.add_argument("--broker", required=True)
     parser.add_argument("--ca-file", type=Path)
@@ -289,6 +919,26 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--loop", action="store_true")
     parser.add_argument("--idle-sleep", type=float, default=10.0)
     parser.add_argument("--requeue-on-failure", action="store_true")
+    parser.add_argument(
+        "--allow-interactive-exec",
+        action="store_true",
+        help="allow interactive_execute leases on this worker",
+    )
+    parser.add_argument(
+        "--allow-interactive-network",
+        action="store_true",
+        help="allow interactive specs with network_mode=system_default",
+    )
+    parser.add_argument(
+        "--allow-python-deps",
+        action="store_true",
+        help="allow requirements_path installation inside the sandbox",
+    )
+    parser.add_argument(
+        "--exec-spool-root",
+        type=Path,
+        help="parent for ephemeral interactive execution workspaces",
+    )
     return parser.parse_args(argv)
 
 
@@ -296,6 +946,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     if args.lease_seconds <= 0 or args.lease_seconds > 86400:
         raise SystemExit("--lease-seconds must be in 1..86400")
+    if args.exec_spool_root is not None:
+        args.exec_spool_root = args.exec_spool_root.expanduser()
+        args.exec_spool_root.mkdir(parents=True, exist_ok=True)
     try:
         if not args.loop:
             try:

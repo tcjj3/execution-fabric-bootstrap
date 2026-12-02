@@ -316,6 +316,12 @@ The worker still never receives the GitHub App private key, a personal PAT, or
 a personal GitHub SSH key.
 
 
+## Interactive execution worker
+
+The pull worker can optionally execute bounded exact-commit Python/pytest experiments for the private ExecutionFabric Interactive Execution Loop. This is disabled by default and requires Bubblewrap plus the explicit `--allow-interactive-exec` service flag. Network and Python dependency installation have separate opt-ins.
+
+See [Interactive Execution Worker](docs/INTERACTIVE_EXECUTION_WORKER.md).
+
 ## Canonical deployment runbooks
 
 For future rebuilds, use the runbooks instead of reconstructing commands from
