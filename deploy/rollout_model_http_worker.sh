@@ -76,7 +76,7 @@ esac
   echo "--api-style must be openai_chat or anthropic_messages" >&2
   exit 2
 }
-[[ -z "$PROVIDER" || "$PROVIDER" =~ ^[A-Za-z0-9][A-Za-z0-9._ -]{0,127}$ ]] || {
+[[ -z "$PROVIDER" || "$PROVIDER" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]] || {
   echo "invalid --provider value" >&2
   exit 2
 }
