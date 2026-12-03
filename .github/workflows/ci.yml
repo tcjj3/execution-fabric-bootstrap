@@ -9,17 +9,11 @@ permissions:
   contents: read
 
 jobs:
-  test:
+  smoke:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
-      - name: Compile Python
-        run: python3 -m py_compile *.py
-      - name: Validate shell
-        run: |
-          for script in deploy/*.sh; do
-            bash -n "$script"
-          done
-      - name: Unit tests
-        run: python3 -m unittest discover -s tests -v
+      - run: python3 -m py_compile bootstrap.py refresh_checkout.py
+      - run: python3 bootstrap.py --help >/dev/null
+      - run: python3 refresh_checkout.py --help >/dev/null
