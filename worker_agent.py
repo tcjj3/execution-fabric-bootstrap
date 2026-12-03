@@ -731,7 +731,8 @@ def _load_model_profile(args: argparse.Namespace, name: str) -> dict:
     if not _MODEL_PROFILE_RE.fullmatch(name):
         raise WorkerAgentError("invalid model profile name")
     allowed = set(getattr(args, "allow_model_profile", None) or [])
-    if name not in allowed:
+    allow_all = bool(getattr(args, "allow_all_model_profiles", False))
+    if not allow_all and name not in allowed:
         raise WorkerAgentError("model profile is not allowed on this worker")
     root = getattr(args, "model_profile_dir", None)
     if root is None:
@@ -1687,6 +1688,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="append",
         default=[],
         help="allow one named server-owned model profile; repeatable",
+    )
+    parser.add_argument(
+        "--allow-all-model-profiles",
+        action="store_true",
+        help=(
+            "allow any valid server-owned profile present in --model-profile-dir; "
+            "ownership, mode and per-profile model allowlists still apply"
+        ),
     )
     return parser.parse_args(argv)
 
