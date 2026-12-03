@@ -210,25 +210,38 @@ install -m 600 -o "$WORKER_USER" -g "$WORKER_USER" \
   "$TMP_PROFILE" "$PROFILE_DIR/$PROFILE.json"
 unset MODEL_API_KEY
 
-echo "[5/6] Reinstall worker service with model profile authority"
-bash "$BOOTSTRAP/deploy/install_worker_agent.sh" \
-  --user "$WORKER_USER" \
-  --bootstrap-dir "$BOOTSTRAP" \
-  --broker "$BROKER" \
-  --ca-file "$CA_FILE" \
-  --worker-token-file "$TOKEN_FILE" \
-  --dest-root "$DEST_ROOT" \
-  --allow-interactive-exec \
-  --allow-interactive-network \
-  --allow-python-deps \
-  --model-profile-dir "$PROFILE_DIR" \
-  --allow-model-profile "$PROFILE"
+echo "[5/6] Ensure persistent worker-wide model profile authority"
+NEED_WORKER_REINSTALL=1
+if systemctl is-active --quiet execution-fabric-worker-git.service; then
+  CURRENT_UNIT="$(systemctl cat execution-fabric-worker-git.service)"
+  if grep -F -- "--model-profile-dir $PROFILE_DIR" <<<"$CURRENT_UNIT" >/dev/null \
+    && grep -F -- "--allow-all-model-profiles" <<<"$CURRENT_UNIT" >/dev/null
+  then
+    NEED_WORKER_REINSTALL=0
+    echo "worker_profile_authority=already-wide"
+  fi
+fi
+
+if [[ "$NEED_WORKER_REINSTALL" -eq 1 ]]; then
+  bash "$BOOTSTRAP/deploy/install_worker_agent.sh" \
+    --user "$WORKER_USER" \
+    --bootstrap-dir "$BOOTSTRAP" \
+    --broker "$BROKER" \
+    --ca-file "$CA_FILE" \
+    --worker-token-file "$TOKEN_FILE" \
+    --dest-root "$DEST_ROOT" \
+    --allow-interactive-exec \
+    --allow-interactive-network \
+    --allow-python-deps \
+    --model-profile-dir "$PROFILE_DIR" \
+    --allow-all-model-profiles
+fi
 
 echo "[6/6] Verify service and profile non-leakage"
 systemctl is-active --quiet execution-fabric-worker-git.service
 UNIT="$(systemctl cat execution-fabric-worker-git.service)"
 grep -F -- "--model-profile-dir $PROFILE_DIR" <<<"$UNIT" >/dev/null
-grep -F -- "--allow-model-profile $PROFILE" <<<"$UNIT" >/dev/null
+grep -F -- "--allow-all-model-profiles" <<<"$UNIT" >/dev/null
 if grep -Eq 'sk-[A-Za-z0-9]+' <<<"$UNIT"; then
   echo "refusing deployment: API key leaked into systemd unit" >&2
   exit 3
@@ -274,3 +287,4 @@ echo "MODEL_HTTP WORKER ROLLOUT: PASS"
 echo "worker_sha=$WORKER_SHA"
 echo "profile=$PROFILE"
 echo "model=$MODEL"
+echo "model_profile_authority=all-valid-local-profiles"

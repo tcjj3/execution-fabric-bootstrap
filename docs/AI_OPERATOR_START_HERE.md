@@ -99,22 +99,37 @@ After that, stop using this public repository as the authority for Core
 production policy. Enter the private checkout and follow its
 `docs/AI_OPERATOR_START_HERE.md`.
 
-## model_http trusted-Core rollout
+## trusted-owner trusted-Core rollout
 
-When deploying or repairing the current tcjj3 `model_http` capability, use
-the bootstrap-safe wrapper rather than assuming the private checkout already
-exists:
+When deploying or repairing current tcjj3 Interactive Execution authority, use
+the bootstrap-safe trusted-owner wrapper rather than assuming the private
+checkout already exists:
 
 ```bash
 cd /home/debian/execution-fabric-bootstrap
 git pull --ff-only
 
-sudo bash deploy/rollout_model_http_core_from_bootstrap.sh \
+sudo bash deploy/rollout_trusted_owner_core_from_bootstrap.sh \
+  --owner tcjj3 \
   --model-profile openrouter-gpt56-sol
 ```
 
 The wrapper is safe for first bootstrap and later refresh. It must run on the
 trusted Core host, not on an ordinary worker or Open Terminal container.
+
+## Upgrade an existing worker to trusted-owner profile authority
+
+On the OpenWebUI/EF worker host:
+
+~~~bash
+cd /home/debian/ai-workspaces/.execution-fabric-bootstrap
+git pull --ff-only
+sudo bash deploy/rollout_trusted_owner_worker.sh
+~~~
+
+This does not ask for, rewrite, or expose model API keys. It widens only the
+worker's standing authority to use valid protected profiles already present (or
+later added) in the profile directory.
 
 ## Refresh an existing private Core checkout
 
@@ -168,11 +183,29 @@ exact refs/heads target
 exact worker/resource
 unexpired grant
 live lease/fencing authority
-Write App selected-repository policy
-Core broker write allowlist
+Write App installation coverage
+Core broker owner/repository write policy
 ```
 
 The raw GitHub Write App token remains on the trusted Core.
+
+## Trusted-owner execution
+
+The public bootstrap supports a persistent worker profile mode and a
+bootstrap-safe Core trusted-owner rollout. Current deployment truth still lives
+in the private production profile.
+
+When that profile says trusted-owner mode is deployed:
+
+- a new `tcjj3/*` source repository does not need another Core mailbox
+  allowlist edit;
+- an already enrolled worker does not need another Core resource allowlist edit;
+- a valid protected local model profile does not need another worker service
+  reinstall or Core model-profile allowlist edit.
+
+GitHub App installation coverage, worker enrollment, exact source/resource
+binding, secret isolation and one-shot controlled-write grants remain real
+boundaries.
 
 ## When examples conflict
 
