@@ -7,13 +7,13 @@ WORKDIR="/home/debian/ExecutionFabric-prod"
 READ_ISSUER="5964402"
 READ_INSTALLATION_ID="186768584"
 READ_APP_KEY="/home/debian/.config/execution-fabric/secrets/github-app.pem"
-PROFILE="openwebui-primary"
+PROFILES=()
 
 usage() {
   cat <<'EOF'
 Usage:
   sudo bash deploy/rollout_model_http_core_from_bootstrap.sh \
-    [--model-profile PROFILE]
+    [--model-profile PROFILE]...
 
 This wrapper is safe for both:
 - first Core checkout bootstrap; and
@@ -21,22 +21,31 @@ This wrapper is safe for both:
 
 For direct OpenRouter MBL:
   --model-profile openrouter-gpt56-sol
+
+Multiple profiles may be supplied to preserve simultaneous lanes, for example:
+  --model-profile openrouter-gpt56-sol \
+  --model-profile openrouter-sonnet45-anthropic
 EOF
 }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --model-profile) PROFILE="$2"; shift 2 ;;
+    --model-profile) PROFILES+=("$2"); shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "unknown argument: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
 
 [[ $EUID -eq 0 ]] || { echo "run as root (sudo)" >&2; exit 1; }
-[[ "$PROFILE" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || {
-  echo "invalid model profile name" >&2
-  exit 2
-}
+if [[ ${#PROFILES[@]} -eq 0 ]]; then
+  PROFILES=("openwebui-primary")
+fi
+for profile in "${PROFILES[@]}"; do
+  [[ "$profile" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || {
+    echo "invalid model profile name: $profile" >&2
+    exit 2
+  }
+done
 
 id "$CORE_USER" >/dev/null
 test -d "$BOOTSTRAP" || {
@@ -104,5 +113,8 @@ do
 done
 
 echo "[4/4] Hand off to validated Core rollout"
-exec bash "$WORKDIR/deploy/systemd/rollout_model_http_core.sh" \
-  --model-profile "$PROFILE"
+PROFILE_ARGS=()
+for profile in "${PROFILES[@]}"; do
+  PROFILE_ARGS+=(--model-profile "$profile")
+done
+exec bash "$WORKDIR/deploy/systemd/rollout_model_http_core.sh" "${PROFILE_ARGS[@]}"
