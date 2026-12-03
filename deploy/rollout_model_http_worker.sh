@@ -14,6 +14,7 @@ MODELS_ENDPOINT="http://127.0.0.1:3000/api/models"
 MODEL=""
 API_STYLE="openai_chat"
 PROVIDER=""
+REUSE_API_KEY_FROM=""
 
 usage() {
   cat <<'EOF'
@@ -24,7 +25,8 @@ Usage:
     [--models-endpoint MODELS_URL] \
     [--model MODEL_ID] \\
     [--api-style openai_chat|anthropic_messages] \\
-    [--provider OPENROUTER_PROVIDER]
+    [--provider OPENROUTER_PROVIDER] \\
+    [--reuse-api-key-from EXISTING_PROFILE]
 
 Defaults preserve the local Open WebUI profile:
   profile=openwebui-primary
@@ -45,8 +47,10 @@ For a provider-pinned Anthropic Messages fossil lane:
   --api-style anthropic_messages
   --provider anthropic
 
-The model API key is read securely from the terminal; it is never accepted as a
-command-line argument and is never written to GitHub/mailbox logs.
+The model API key is read securely from the terminal unless --reuse-api-key-from
+is supplied. Reuse reads the key from an existing worker-owned 0400/0600 profile
+without printing it. The key is never accepted as a command-line argument and is
+never written to GitHub/mailbox logs.
 EOF
 }
 
@@ -58,6 +62,7 @@ while [[ $# -gt 0 ]]; do
     --model) MODEL="$2"; shift 2 ;;
     --api-style) API_STYLE="$2"; shift 2 ;;
     --provider) PROVIDER="$2"; shift 2 ;;
+    --reuse-api-key-from) REUSE_API_KEY_FROM="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "unknown argument: $1" >&2; usage >&2; exit 2 ;;
   esac
@@ -68,6 +73,12 @@ done
   echo "invalid model profile name" >&2
   exit 2
 }
+if [[ -n "$REUSE_API_KEY_FROM" ]]; then
+  [[ "$REUSE_API_KEY_FROM" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || {
+    echo "invalid --reuse-api-key-from profile name" >&2
+    exit 2
+  }
+fi
 case "$ENDPOINT" in
   http://*|https://*) ;;
   *) echo "--endpoint must use http(s)" >&2; exit 2 ;;
@@ -95,10 +106,41 @@ runuser -u "$WORKER_USER" -- git -C "$BOOTSTRAP" pull --ff-only
 WORKER_SHA="$(git -C "$BOOTSTRAP" rev-parse HEAD)"
 echo "WORKER_SHA=$WORKER_SHA"
 
-echo "[2/6] Read model API key without echo"
-read -r -s -p "Model API key: " MODEL_API_KEY
-printf '\n'
-[[ -n "$MODEL_API_KEY" ]] || { echo "empty API key" >&2; exit 2; }
+echo "[2/6] Acquire model API key"
+if [[ -n "$REUSE_API_KEY_FROM" ]]; then
+  SOURCE_PROFILE="$PROFILE_DIR/$REUSE_API_KEY_FROM.json"
+  [[ -f "$SOURCE_PROFILE" && ! -L "$SOURCE_PROFILE" ]] || {
+    echo "existing model profile is missing or unsafe: $SOURCE_PROFILE" >&2
+    exit 2
+  }
+  MODEL_API_KEY="$(runuser -u "$WORKER_USER" -- python3 - "$SOURCE_PROFILE" <<'PY'
+import json
+import os
+import stat
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+st = path.stat()
+mode = stat.S_IMODE(st.st_mode)
+if st.st_uid != os.geteuid():
+    raise SystemExit("existing model profile is not owned by the worker user")
+if mode not in {0o400, 0o600}:
+    raise SystemExit(f"existing model profile has unsafe mode: {oct(mode)}")
+value = json.loads(path.read_text(encoding="utf-8"))
+key = value.get("api_key")
+if not isinstance(key, str) or not key:
+    raise SystemExit("existing model profile has no reusable api_key")
+print(key, end="")
+PY
+)"
+  [[ -n "$MODEL_API_KEY" ]] || { echo "reused API key is empty" >&2; exit 2; }
+  echo "reused_api_key_from=$REUSE_API_KEY_FROM"
+else
+  read -r -s -p "Model API key: " MODEL_API_KEY
+  printf '\n'
+  [[ -n "$MODEL_API_KEY" ]] || { echo "empty API key" >&2; exit 2; }
+fi
 
 echo "[3/6] Verify key and discover accessible models"
 MODELS_JSON="$(MODEL_API_KEY="$MODEL_API_KEY" python3 - "$MODELS_ENDPOINT" <<'PY'
@@ -211,6 +253,10 @@ install -m 600 -o "$WORKER_USER" -g "$WORKER_USER" \
 unset MODEL_API_KEY
 
 echo "[5/6] Reinstall worker service with model profile authority"
+MODEL_PROFILE_ARGS=(--allow-model-profile "$PROFILE")
+if [[ -n "$REUSE_API_KEY_FROM" && "$REUSE_API_KEY_FROM" != "$PROFILE" ]]; then
+  MODEL_PROFILE_ARGS+=(--allow-model-profile "$REUSE_API_KEY_FROM")
+fi
 bash "$BOOTSTRAP/deploy/install_worker_agent.sh" \
   --user "$WORKER_USER" \
   --bootstrap-dir "$BOOTSTRAP" \
@@ -222,13 +268,16 @@ bash "$BOOTSTRAP/deploy/install_worker_agent.sh" \
   --allow-interactive-network \
   --allow-python-deps \
   --model-profile-dir "$PROFILE_DIR" \
-  --allow-model-profile "$PROFILE"
+  "${MODEL_PROFILE_ARGS[@]}"
 
 echo "[6/6] Verify service and profile non-leakage"
 systemctl is-active --quiet execution-fabric-worker-git.service
 UNIT="$(systemctl cat execution-fabric-worker-git.service)"
 grep -F -- "--model-profile-dir $PROFILE_DIR" <<<"$UNIT" >/dev/null
 grep -F -- "--allow-model-profile $PROFILE" <<<"$UNIT" >/dev/null
+if [[ -n "$REUSE_API_KEY_FROM" && "$REUSE_API_KEY_FROM" != "$PROFILE" ]]; then
+  grep -F -- "--allow-model-profile $REUSE_API_KEY_FROM" <<<"$UNIT" >/dev/null
+fi
 if grep -Eq 'sk-[A-Za-z0-9]+' <<<"$UNIT"; then
   echo "refusing deployment: API key leaked into systemd unit" >&2
   exit 3
@@ -274,3 +323,4 @@ echo "MODEL_HTTP WORKER ROLLOUT: PASS"
 echo "worker_sha=$WORKER_SHA"
 echo "profile=$PROFILE"
 echo "model=$MODEL"
+echo "reuse_api_key_from=${REUSE_API_KEY_FROM:-none}"
