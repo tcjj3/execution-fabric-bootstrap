@@ -443,3 +443,191 @@ class WorkerAgentTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+    def test_validate_model_http_spec_requires_profile_and_network(self):
+        spec = {
+            "protocol_version": "0.1",
+            "execution_id": "iex-model-1",
+            "source_repository": "tcjj3/demo",
+            "source_commit": "a" * 40,
+            "runner_profile": "model_http",
+            "entrypoint": "cases/S01.json",
+            "args": [],
+            "cwd": ".",
+            "network_mode": "system_default",
+            "timeout_seconds": 60,
+            "selector": {},
+            "requirements_path": None,
+            "model_profile": "openwebui-primary",
+            "artifacts": ["output/model-http-result.json"],
+            "environment": {},
+            "max_output_chars": 1000,
+            "max_artifacts": 5,
+            "max_artifact_bytes": 65536,
+            "max_total_artifact_bytes": 131072,
+            "metadata": {},
+        }
+        raw = json.dumps(
+            spec,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        lease = {
+            "request": {
+                "payload": {
+                    "handler": "interactive_execute",
+                    "spec": spec,
+                    "spec_sha256": hashlib.sha256(raw).hexdigest(),
+                }
+            }
+        }
+        parsed = worker_agent._validate_interactive_spec(
+            lease, "tcjj3/demo", "a" * 40
+        )
+        self.assertEqual(parsed["model_profile"], "openwebui-primary")
+
+        spec["network_mode"] = "none"
+        raw = json.dumps(
+            spec, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")
+        lease["request"]["payload"]["spec_sha256"] = hashlib.sha256(raw).hexdigest()
+        with self.assertRaisesRegex(worker_agent.WorkerAgentError, "system_default"):
+            worker_agent._validate_interactive_spec(
+                lease, "tcjj3/demo", "a" * 40
+            )
+
+    def test_model_profile_requires_private_worker_owned_file(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            profile = root / "openwebui-primary.json"
+            profile.write_text(
+                json.dumps(
+                    {
+                        "endpoint": "http://127.0.0.1:3000/api/chat/completions",
+                        "api_key": "sk-test-secret",
+                        "allowed_models": ["demo-model"],
+                        "default_model": "demo-model",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            profile.chmod(0o600)
+            args = argparse.Namespace(
+                model_profile_dir=root,
+                allow_model_profile=["openwebui-primary"],
+            )
+            loaded = worker_agent._load_model_profile(
+                args, "openwebui-primary"
+            )
+            self.assertEqual(loaded["default_model"], "demo-model")
+
+            profile.chmod(0o644)
+            with self.assertRaisesRegex(
+                worker_agent.WorkerAgentError, "permissions"
+            ):
+                worker_agent._load_model_profile(
+                    args, "openwebui-primary"
+                )
+
+    def test_model_http_receipt_never_contains_api_key(self):
+        class FakeResponse:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, _limit):
+                return json.dumps(
+                    {
+                        "choices": [
+                            {
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "hello from model",
+                                }
+                            }
+                        ]
+                    }
+                ).encode("utf-8")
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            profiles = root / "profiles"
+            profiles.mkdir()
+            secret = "sk-test-secret-must-not-leak"
+            profile = profiles / "openwebui-primary.json"
+            profile.write_text(
+                json.dumps(
+                    {
+                        "endpoint": "http://127.0.0.1:3000/api/chat/completions",
+                        "api_key": secret,
+                        "allowed_models": ["demo-model"],
+                        "default_model": "demo-model",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            profile.chmod(0o600)
+
+            workspace = root / "workspace"
+            workspace.mkdir()
+            request_file = workspace / "case.json"
+            request_file.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "messages": [
+                            {"role": "user", "content": "hello"}
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            spec = {
+                "execution_id": "iex-model-1",
+                "entrypoint": "case.json",
+                "model_profile": "openwebui-primary",
+                "timeout_seconds": 30,
+                "max_output_chars": 10000,
+                "max_artifacts": 5,
+                "max_artifact_bytes": 65536,
+                "max_total_artifact_bytes": 131072,
+                "artifacts": ["output/model-http-result.json"],
+                "network_mode": "system_default",
+            }
+            args = argparse.Namespace(
+                model_profile_dir=profiles,
+                allow_model_profile=["openwebui-primary"],
+            )
+            captured = {}
+
+            def fake_urlopen(req, timeout):
+                captured["authorization"] = req.get_header("Authorization")
+                captured["timeout"] = timeout
+                return FakeResponse()
+
+            with patch("worker_agent.urllib.request.urlopen", side_effect=fake_urlopen):
+                receipt = worker_agent._execute_model_http(
+                    args=args,
+                    spec=spec,
+                    workspace=workspace,
+                    repository="tcjj3/demo",
+                    commit="a" * 40,
+                )
+
+            self.assertEqual(captured["authorization"], f"Bearer {secret}")
+            self.assertEqual(receipt["status"], "succeeded")
+            self.assertEqual(receipt["environment"]["model_profile"], "openwebui-primary")
+            self.assertEqual(receipt["environment"]["model"], "demo-model")
+            serialized = json.dumps(receipt)
+            self.assertNotIn(secret, serialized)
+            artifact = base64.b64decode(
+                receipt["artifacts"][0]["content_base64"]
+            ).decode("utf-8")
+            self.assertNotIn(secret, artifact)
+            self.assertIn("hello from model", artifact)
