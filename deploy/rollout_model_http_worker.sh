@@ -1,0 +1,186 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+WORKER_USER="debian"
+BOOTSTRAP="/home/debian/ai-workspaces/.execution-fabric-bootstrap"
+BROKER="https://142.44.137.105:9443"
+CA_FILE="/home/debian/.config/execution-fabric/broker/broker.crt"
+TOKEN_FILE="/home/debian/.config/execution-fabric/broker/worker-token"
+DEST_ROOT="/home/debian/ai-workspaces"
+PROFILE_DIR="/home/debian/.config/execution-fabric/model-profiles"
+PROFILE="openwebui-primary"
+ENDPOINT="http://127.0.0.1:3000/api/chat/completions"
+MODELS_ENDPOINT="http://127.0.0.1:3000/api/models"
+MODEL=""
+
+usage() {
+  cat <<'EOF'
+Usage:
+  sudo bash deploy/rollout_model_http_worker.sh [--model MODEL_ID]
+
+The Open WebUI API key is read securely from the terminal; it is never accepted
+as a command-line argument and is never written to GitHub/mailbox logs.
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --model) MODEL="$2"; shift 2 ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "unknown argument: $1" >&2; usage >&2; exit 2 ;;
+  esac
+done
+
+[[ $EUID -eq 0 ]] || { echo "run as root (sudo)" >&2; exit 1; }
+id "$WORKER_USER" >/dev/null
+for path in "$BOOTSTRAP" "$CA_FILE" "$TOKEN_FILE"; do
+  [[ -e "$path" ]] || { echo "missing required production path: $path" >&2; exit 2; }
+done
+
+echo "[1/6] Refresh public worker bootstrap"
+runuser -u "$WORKER_USER" -- git -C "$BOOTSTRAP" pull --ff-only
+WORKER_SHA="$(git -C "$BOOTSTRAP" rev-parse HEAD)"
+echo "WORKER_SHA=$WORKER_SHA"
+
+echo "[2/6] Read Open WebUI API key without echo"
+read -r -s -p "Open WebUI API key: " OPENWEBUI_API_KEY
+printf '\n'
+[[ -n "$OPENWEBUI_API_KEY" ]] || { echo "empty API key" >&2; exit 2; }
+
+echo "[3/6] Verify key and discover accessible models"
+MODELS_JSON="$(OPENWEBUI_API_KEY="$OPENWEBUI_API_KEY" python3 - "$MODELS_ENDPOINT" <<'PY'
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+
+url = sys.argv[1]
+req = urllib.request.Request(
+    url,
+    headers={
+        "Authorization": "Bearer " + os.environ["OPENWEBUI_API_KEY"],
+        "User-Agent": "execution-fabric-model-http-rollout/0.1",
+    },
+)
+try:
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        raw = resp.read(4 * 1024 * 1024)
+except urllib.error.HTTPError as exc:
+    body = exc.read(2048).decode("utf-8", errors="replace")
+    raise SystemExit(f"Open WebUI model probe failed: HTTP {exc.code}: {body}")
+value = json.loads(raw.decode("utf-8"))
+if isinstance(value, dict):
+    rows = value.get("data") or value.get("models") or []
+elif isinstance(value, list):
+    rows = value
+else:
+    rows = []
+ids = []
+for row in rows:
+    if isinstance(row, dict):
+        mid = row.get("id") or row.get("model")
+        if isinstance(mid, str) and mid:
+            ids.append(mid)
+ids = list(dict.fromkeys(ids))
+if not ids:
+    raise SystemExit("Open WebUI returned no accessible model IDs")
+print(json.dumps(ids))
+PY
+)"
+
+mapfile -t AVAILABLE_MODELS < <(
+  python3 - "$MODELS_JSON" <<'PY'
+import json, sys
+for item in json.loads(sys.argv[1]):
+    print(item)
+PY
+)
+
+if [[ -n "$MODEL" ]]; then
+  FOUND=0
+  for item in "${AVAILABLE_MODELS[@]}"; do
+    [[ "$item" == "$MODEL" ]] && FOUND=1
+  done
+  [[ "$FOUND" -eq 1 ]] || {
+    echo "requested model is not accessible through this key: $MODEL" >&2
+    printf '  %s\n' "${AVAILABLE_MODELS[@]}" >&2
+    exit 2
+  }
+else
+  echo "Accessible models:"
+  select item in "${AVAILABLE_MODELS[@]}"; do
+    if [[ -n "$item" ]]; then
+      MODEL="$item"
+      break
+    fi
+    echo "invalid selection" >&2
+  done
+fi
+
+echo "selected_model=$MODEL"
+
+echo "[4/6] Install server-owned model profile"
+install -d -m 700 -o "$WORKER_USER" -g "$WORKER_USER" "$PROFILE_DIR"
+TMP_PROFILE="$(mktemp)"
+trap 'rm -f "$TMP_PROFILE"; unset OPENWEBUI_API_KEY' EXIT
+OPENWEBUI_API_KEY="$OPENWEBUI_API_KEY" MODEL="$MODEL" ENDPOINT="$ENDPOINT" python3 - "$TMP_PROFILE" <<'PY'
+import json
+import os
+import sys
+from pathlib import Path
+
+Path(sys.argv[1]).write_text(
+    json.dumps(
+        {
+            "endpoint": os.environ["ENDPOINT"],
+            "api_key": os.environ["OPENWEBUI_API_KEY"],
+            "allowed_models": [os.environ["MODEL"]],
+            "default_model": os.environ["MODEL"],
+        },
+        indent=2,
+    ) + "\n",
+    encoding="utf-8",
+)
+PY
+install -m 600 -o "$WORKER_USER" -g "$WORKER_USER"   "$TMP_PROFILE" "$PROFILE_DIR/$PROFILE.json"
+unset OPENWEBUI_API_KEY
+
+echo "[5/6] Reinstall worker service with model profile authority"
+bash "$BOOTSTRAP/deploy/install_worker_agent.sh"   --user "$WORKER_USER"   --bootstrap-dir "$BOOTSTRAP"   --broker "$BROKER"   --ca-file "$CA_FILE"   --worker-token-file "$TOKEN_FILE"   --dest-root "$DEST_ROOT"   --allow-interactive-exec   --allow-interactive-network   --allow-python-deps   --model-profile-dir "$PROFILE_DIR"   --allow-model-profile "$PROFILE"
+
+echo "[6/6] Verify service and profile non-leakage"
+systemctl is-active --quiet execution-fabric-worker-git.service
+UNIT="$(systemctl cat execution-fabric-worker-git.service)"
+grep -F -- "--model-profile-dir $PROFILE_DIR" <<<"$UNIT" >/dev/null
+grep -F -- "--allow-model-profile $PROFILE" <<<"$UNIT" >/dev/null
+if grep -Eq 'sk-[A-Za-z0-9]+' <<<"$UNIT"; then
+  echo "refusing deployment: API key leaked into systemd unit" >&2
+  exit 3
+fi
+
+runuser -u "$WORKER_USER" -- python3 - "$PROFILE_DIR/$PROFILE.json" "$MODEL" <<'PY'
+import json
+import os
+import stat
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+expected_model = sys.argv[2]
+value = json.loads(path.read_text(encoding="utf-8"))
+mode = stat.S_IMODE(path.stat().st_mode)
+assert mode == 0o600, oct(mode)
+assert value["endpoint"].endswith("/api/chat/completions")
+assert value["default_model"] == expected_model
+assert value["allowed_models"] == [expected_model]
+assert isinstance(value["api_key"], str) and value["api_key"]
+print("MODEL PROFILE LOCAL CHECK: PASS")
+print("profile=openwebui-primary")
+print("model=" + expected_model)
+PY
+
+echo "MODEL_HTTP WORKER ROLLOUT: PASS"
+echo "worker_sha=$WORKER_SHA"
+echo "profile=$PROFILE"
+echo "model=$MODEL"
