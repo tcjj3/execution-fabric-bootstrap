@@ -145,6 +145,27 @@ No installation token should appear in `.git/config`.
 
 
 
+## Bootstrap-safe model_http Core rollout
+
+For tcjj3 production `model_http`, do not assume the private Core checkout
+already exists. On the trusted Core, use:
+
+```bash
+cd /home/debian/execution-fabric-bootstrap
+git pull --ff-only
+
+sudo bash deploy/rollout_model_http_core_from_bootstrap.sh \
+  --model-profile openrouter-gpt56-sol
+```
+
+This wrapper handles both first-time private checkout materialization and later
+fast-forward refreshes, then hands off to the private Core rollout. It also
+refuses to continue when the host lacks trusted-Core production state.
+
+Do not replace it with a direct call to an internal script under
+`/home/debian/ExecutionFabric-prod` unless that checkout has already been
+proven to exist and the private runbook explicitly calls for the second stage.
+
 ## Refresh an existing private checkout
 
 Do not run a plain `git pull` against a private checkout whose origin is a
