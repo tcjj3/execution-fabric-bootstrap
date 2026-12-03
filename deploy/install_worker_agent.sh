@@ -28,6 +28,8 @@ UNIT_NAME="execution-fabric-worker-git.service"
 ALLOW_INTERACTIVE_EXEC=0
 ALLOW_INTERACTIVE_NETWORK=0
 ALLOW_PYTHON_DEPS=0
+MODEL_PROFILE_DIR=""
+ALLOW_MODEL_PROFILES=()
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -44,6 +46,8 @@ while [[ $# -gt 0 ]]; do
     --allow-interactive-exec) ALLOW_INTERACTIVE_EXEC=1; shift ;;
     --allow-interactive-network) ALLOW_INTERACTIVE_NETWORK=1; shift ;;
     --allow-python-deps) ALLOW_PYTHON_DEPS=1; shift ;;
+    --model-profile-dir) MODEL_PROFILE_DIR="$2"; shift 2 ;;
+    --allow-model-profile) ALLOW_MODEL_PROFILES+=("$2"); shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "unknown argument: $1" >&2; usage >&2; exit 2 ;;
   esac
@@ -77,6 +81,17 @@ if [[ "$ALLOW_INTERACTIVE_NETWORK" -eq 1 || "$ALLOW_PYTHON_DEPS" -eq 1 ]]; then
   }
 fi
 
+if [[ ${#ALLOW_MODEL_PROFILES[@]} -gt 0 ]]; then
+  [[ "$ALLOW_INTERACTIVE_EXEC" -eq 1 && "$ALLOW_INTERACTIVE_NETWORK" -eq 1 ]] || {
+    echo "model profiles require --allow-interactive-exec and --allow-interactive-network" >&2
+    exit 2
+  }
+  [[ -n "$MODEL_PROFILE_DIR" && -d "$MODEL_PROFILE_DIR" ]] || {
+    echo "--model-profile-dir must name an existing directory" >&2
+    exit 2
+  }
+fi
+
 if [[ "$ALLOW_INTERACTIVE_EXEC" -eq 1 ]]; then
   command -v bwrap >/dev/null || {
     echo "bubblewrap (bwrap) is required for interactive execution" >&2
@@ -101,6 +116,12 @@ EXTRA_AGENT_ARGS=""
 [[ "$ALLOW_INTERACTIVE_EXEC" -eq 1 ]] && EXTRA_AGENT_ARGS+=" --allow-interactive-exec"
 [[ "$ALLOW_INTERACTIVE_NETWORK" -eq 1 ]] && EXTRA_AGENT_ARGS+=" --allow-interactive-network"
 [[ "$ALLOW_PYTHON_DEPS" -eq 1 ]] && EXTRA_AGENT_ARGS+=" --allow-python-deps"
+if [[ ${#ALLOW_MODEL_PROFILES[@]} -gt 0 ]]; then
+  EXTRA_AGENT_ARGS+=" --model-profile-dir $MODEL_PROFILE_DIR"
+  for profile in "${ALLOW_MODEL_PROFILES[@]}"; do
+    EXTRA_AGENT_ARGS+=" --allow-model-profile $profile"
+  done
+fi
 
 cat > "$TMP" <<EOF
 [Unit]
@@ -153,3 +174,5 @@ echo "dest_root=$DEST_ROOT"
 echo "interactive_exec_enabled=$ALLOW_INTERACTIVE_EXEC"
 echo "interactive_network_enabled=$ALLOW_INTERACTIVE_NETWORK"
 echo "python_deps_enabled=$ALLOW_PYTHON_DEPS"
+echo "model_profile_dir=${MODEL_PROFILE_DIR:-none}"
+printf "allowed_model_profiles=%s\n" "${ALLOW_MODEL_PROFILES[*]:-none}"
