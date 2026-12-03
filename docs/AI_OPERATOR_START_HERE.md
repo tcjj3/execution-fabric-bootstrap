@@ -117,6 +117,20 @@ sudo bash deploy/rollout_trusted_owner_core_from_bootstrap.sh \
 The wrapper is safe for first bootstrap and later refresh. It must run on the
 trusted Core host, not on an ordinary worker or Open Terminal container.
 
+## Upgrade an existing worker to trusted-owner profile authority
+
+On the OpenWebUI/EF worker host:
+
+~~~bash
+cd /home/debian/ai-workspaces/.execution-fabric-bootstrap
+git pull --ff-only
+sudo bash deploy/rollout_trusted_owner_worker.sh
+~~~
+
+This does not ask for, rewrite, or expose model API keys. It widens only the
+worker's standing authority to use valid protected profiles already present (or
+later added) in the profile directory.
+
 ## Refresh an existing private Core checkout
 
 Do not use a plain unauthenticated `git pull` against the credential-free
