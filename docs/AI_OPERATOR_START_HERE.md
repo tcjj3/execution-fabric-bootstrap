@@ -99,6 +99,23 @@ After that, stop using this public repository as the authority for Core
 production policy. Enter the private checkout and follow its
 `docs/AI_OPERATOR_START_HERE.md`.
 
+## model_http trusted-Core rollout
+
+When deploying or repairing the current tcjj3 `model_http` capability, use
+the bootstrap-safe wrapper rather than assuming the private checkout already
+exists:
+
+```bash
+cd /home/debian/execution-fabric-bootstrap
+git pull --ff-only
+
+sudo bash deploy/rollout_model_http_core_from_bootstrap.sh \
+  --model-profile openrouter-gpt56-sol
+```
+
+The wrapper is safe for first bootstrap and later refresh. It must run on the
+trusted Core host, not on an ordinary worker or Open Terminal container.
+
 ## Refresh an existing private Core checkout
 
 Do not use a plain unauthenticated `git pull` against the credential-free
