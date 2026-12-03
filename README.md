@@ -145,21 +145,22 @@ No installation token should appear in `.git/config`.
 
 
 
-## Bootstrap-safe model_http Core rollout
+## Bootstrap-safe trusted-owner Core rollout
 
-For tcjj3 production `model_http`, do not assume the private Core checkout
-already exists. On the trusted Core, use:
+For current tcjj3 production, do not assume the private Core checkout already
+exists. On the trusted Core, use the trusted-owner rollout:
 
 ```bash
 cd /home/debian/execution-fabric-bootstrap
 git pull --ff-only
 
-sudo bash deploy/rollout_model_http_core_from_bootstrap.sh \
+sudo bash deploy/rollout_trusted_owner_core_from_bootstrap.sh \
+  --owner tcjj3 \
   --model-profile openrouter-gpt56-sol
 ```
 
 This wrapper handles both first-time private checkout materialization and later
-fast-forward refreshes, then hands off to the private Core rollout. It also
+fast-forward refreshes, then hands off to the private trusted-owner Core rollout. It also
 refuses to continue when the host lacks trusted-Core production state.
 
 Do not replace it with a direct call to an internal script under
@@ -342,6 +343,23 @@ a personal GitHub SSH key.
 The pull worker can optionally execute bounded exact-commit Python/pytest experiments for the private ExecutionFabric Interactive Execution Loop. This is disabled by default and requires Bubblewrap plus the explicit `--allow-interactive-exec` service flag. Network and Python dependency installation have separate opt-ins.
 
 See [Interactive Execution Worker](docs/INTERACTIVE_EXECUTION_WORKER.md).
+
+## Persistent model-profile authority
+
+Once a worker service is installed with:
+
+~~~text
+--model-profile-dir <protected-dir>
+--allow-all-model-profiles
+~~~
+
+any valid server-owned profile file in that directory can be used without
+reinstalling the worker service. Profile files must still be worker-owned,
+non-symlink files with mode 0400 or 0600, and each profile still constrains its
+own allowed model IDs.
+
+`deploy/rollout_model_http_worker.sh` installs/replaces a profile and only
+reinstalls the worker when this persistent authority is not already present.
 
 ## Canonical deployment runbooks
 
