@@ -759,6 +759,8 @@ def _load_model_profile(args: argparse.Namespace, name: str) -> dict:
     api_key = value.get("api_key")
     allowed_models = value.get("allowed_models")
     default_model = value.get("default_model")
+    api_style = value.get("api_style", "openai_chat")
+    provider_pin = value.get("provider_pin")
     if not isinstance(endpoint, str) or not endpoint.startswith(("http://", "https://")):
         raise WorkerAgentError("model profile endpoint must use http(s)")
     if not isinstance(api_key, str) or not api_key:
@@ -771,11 +773,63 @@ def _load_model_profile(args: argparse.Namespace, name: str) -> dict:
         raise WorkerAgentError("model profile allowed_models must be a non-empty string list")
     if default_model is not None and default_model not in allowed_models:
         raise WorkerAgentError("model profile default_model is not allowed")
+    if api_style not in {"openai_chat", "anthropic_messages"}:
+        raise WorkerAgentError("model profile api_style is unsupported")
+
+    normalized_provider_pin = None
+    if provider_pin is not None:
+        if not isinstance(provider_pin, dict):
+            raise WorkerAgentError("model profile provider_pin must be an object")
+        unknown = set(provider_pin) - {
+            "only", "order", "allow_fallbacks", "require_parameters"
+        }
+        if unknown:
+            raise WorkerAgentError(
+                "model profile provider_pin contains unsupported keys: "
+                + ", ".join(sorted(unknown))
+            )
+        only = provider_pin.get("only")
+        order = provider_pin.get("order")
+        if (
+            not isinstance(only, list)
+            or len(only) != 1
+            or any(
+                not isinstance(item, str)
+                or not item
+                or len(item) > 128
+                or "\x00" in item
+                for item in only
+            )
+        ):
+            raise WorkerAgentError(
+                "model profile provider_pin.only must contain exactly one provider"
+            )
+        if order != only:
+            raise WorkerAgentError(
+                "model profile provider_pin.order must equal provider_pin.only"
+            )
+        if provider_pin.get("allow_fallbacks") is not False:
+            raise WorkerAgentError(
+                "model profile provider_pin requires allow_fallbacks=false"
+            )
+        if provider_pin.get("require_parameters") is not True:
+            raise WorkerAgentError(
+                "model profile provider_pin requires require_parameters=true"
+            )
+        normalized_provider_pin = {
+            "only": list(only),
+            "order": list(order),
+            "allow_fallbacks": False,
+            "require_parameters": True,
+        }
+
     return {
         "endpoint": endpoint,
         "api_key": api_key,
         "allowed_models": list(dict.fromkeys(allowed_models)),
         "default_model": default_model,
+        "api_style": api_style,
+        "provider_pin": normalized_provider_pin,
     }
 
 
@@ -815,13 +869,26 @@ def _load_model_request(workspace: Path, spec: dict, profile: dict) -> dict:
     parameters = value.get("parameters") or {}
     if not isinstance(parameters, dict):
         raise WorkerAgentError("model_http parameters must be an object")
-    allowed_parameter_keys = {
-        "temperature",
-        "top_p",
-        "max_tokens",
-        "seed",
-        "stop",
-    }
+    if profile["api_style"] == "anthropic_messages":
+        allowed_parameter_keys = {
+            "temperature",
+            "top_p",
+            "top_k",
+            "max_tokens",
+            "stop_sequences",
+        }
+        if "max_tokens" not in parameters:
+            raise WorkerAgentError(
+                "anthropic_messages model_http requests require max_tokens"
+            )
+    else:
+        allowed_parameter_keys = {
+            "temperature",
+            "top_p",
+            "max_tokens",
+            "seed",
+            "stop",
+        }
     unknown = set(parameters) - allowed_parameter_keys
     if unknown:
         raise WorkerAgentError(
@@ -848,44 +915,75 @@ def _execute_model_http(
     body = {
         "model": request_value["model"],
         "messages": request_value["messages"],
-        "stream": False,
         **request_value["parameters"],
     }
+    if profile["api_style"] == "openai_chat":
+        body["stream"] = False
+    if profile.get("provider_pin") is not None:
+        body["provider"] = profile["provider_pin"]
+
     canonical_request = json.dumps(
         body,
         ensure_ascii=False,
         sort_keys=True,
         separators=(",", ":"),
     ).encode("utf-8")
+
+    output = workspace / "output"
+    output.mkdir(parents=True, exist_ok=True)
+    (output / "model-http-request.body").write_bytes(canonical_request)
+
     req = urllib.request.Request(
         profile["endpoint"],
         data=canonical_request,
         headers={
             "Authorization": f"Bearer {profile['api_key']}",
             "Content-Type": "application/json",
-            "User-Agent": "execution-fabric-model-http/0.1",
+            "User-Agent": "execution-fabric-model-http/0.2",
         },
         method="POST",
     )
 
     started = time.monotonic()
     http_status = None
+    response_headers: dict[str, str] = {}
     raw = b""
     error_text = None
     timed_out = False
     try:
         with urllib.request.urlopen(req, timeout=spec["timeout_seconds"]) as resp:
             http_status = int(resp.status)
+            response_headers = {
+                str(key): str(value)
+                for key, value in resp.headers.items()
+                if str(key).lower() not in {
+                    "authorization", "proxy-authorization", "set-cookie"
+                }
+            }
             raw = resp.read(4 * 1024 * 1024 + 1)
             if len(raw) > 4 * 1024 * 1024:
                 raise WorkerAgentError("model_http response exceeds 4 MiB")
     except urllib.error.HTTPError as exc:
         http_status = int(exc.code)
+        if exc.headers is not None:
+            response_headers = {
+                str(key): str(value)
+                for key, value in exc.headers.items()
+                if str(key).lower() not in {
+                    "authorization", "proxy-authorization", "set-cookie"
+                }
+            }
         raw = exc.read(65536)
         error_text = f"model endpoint returned HTTP {http_status}"
     except (TimeoutError, OSError) as exc:
         timed_out = isinstance(exc, TimeoutError) or "timed out" in str(exc).lower()
         error_text = "model endpoint timed out" if timed_out else "model endpoint request failed"
+
+    (output / "model-http-response.body").write_bytes(raw)
+    (output / "model-http-response.headers.json").write_text(
+        json.dumps(response_headers, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
 
     latency_ms = int((time.monotonic() - started) * 1000)
     parsed = None
@@ -897,11 +995,21 @@ def _execute_model_http(
             if error_text is None:
                 error_text = "model endpoint returned non-JSON response"
     if isinstance(parsed, dict):
-        try:
-            assistant_text = parsed["choices"][0]["message"]["content"]
-        except (KeyError, IndexError, TypeError):
-            if error_text is None:
-                error_text = "model endpoint response has no assistant message"
+        if profile["api_style"] == "anthropic_messages":
+            content = parsed.get("content")
+            if isinstance(content, list):
+                assistant_text = "".join(
+                    str(part.get("text") or "")
+                    for part in content
+                    if isinstance(part, dict) and part.get("type") == "text"
+                )
+        else:
+            try:
+                assistant_text = parsed["choices"][0]["message"]["content"]
+            except (KeyError, IndexError, TypeError):
+                assistant_text = None
+        if not isinstance(assistant_text, str) and error_text is None:
+            error_text = "model endpoint response has no assistant message"
 
     success = (
         error_text is None
@@ -910,18 +1018,20 @@ def _execute_model_http(
         and isinstance(assistant_text, str)
     )
     result = {
-        "protocol_version": "0.1",
+        "protocol_version": "0.2",
         "model_profile": profile_name,
+        "api_style": profile["api_style"],
         "model": request_value["model"],
+        "provider_pin": profile.get("provider_pin"),
         "request_sha256": hashlib.sha256(canonical_request).hexdigest(),
+        "response_sha256": hashlib.sha256(raw).hexdigest(),
         "http_status": http_status,
         "latency_ms": latency_ms,
         "assistant_text": assistant_text,
         "response": parsed,
+        "response_headers": response_headers,
         "error": error_text,
     }
-    output = workspace / "output"
-    output.mkdir(parents=True, exist_ok=True)
     (output / "model-http-result.json").write_text(
         json.dumps(result, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
@@ -931,6 +1041,7 @@ def _execute_model_http(
     stdout = (
         f"MODEL HTTP: {'PASS' if success else 'FAIL'}\n"
         f"profile={profile_name}\n"
+        f"api_style={profile['api_style']}\n"
         f"model={request_value['model']}\n"
         f"http_status={http_status}\n"
         f"latency_ms={latency_ms}\n"
@@ -958,14 +1069,15 @@ def _execute_model_http(
             "sandbox": "server-owned-model-http",
             "dependency_install": False,
             "model_profile": profile_name,
+            "api_style": profile["api_style"],
             "model": request_value["model"],
+            "provider_pin": profile.get("provider_pin"),
         },
         "evidence_sha256": None,
         "error": None,
     }
     receipt["evidence_sha256"] = _interactive_receipt_hash(receipt)
     return receipt
-
 
 def _collect_artifacts(workspace: Path, spec: dict) -> list[dict]:
     records: list[dict] = []

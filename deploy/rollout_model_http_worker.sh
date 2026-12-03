@@ -12,6 +12,8 @@ PROFILE="openwebui-primary"
 ENDPOINT="http://127.0.0.1:3000/api/chat/completions"
 MODELS_ENDPOINT="http://127.0.0.1:3000/api/models"
 MODEL=""
+API_STYLE="openai_chat"
+PROVIDER=""
 
 usage() {
   cat <<'EOF'
@@ -20,7 +22,9 @@ Usage:
     [--profile PROFILE] \
     [--endpoint CHAT_COMPLETIONS_URL] \
     [--models-endpoint MODELS_URL] \
-    [--model MODEL_ID]
+    [--model MODEL_ID] \\
+    [--api-style openai_chat|anthropic_messages] \\
+    [--provider OPENROUTER_PROVIDER]
 
 Defaults preserve the local Open WebUI profile:
   profile=openwebui-primary
@@ -33,6 +37,14 @@ For direct OpenRouter:
   --models-endpoint https://openrouter.ai/api/v1/models
   --model openai/gpt-5.6-sol
 
+For a provider-pinned Anthropic Messages fossil lane:
+  --profile openrouter-sonnet45-anthropic
+  --endpoint https://openrouter.ai/api/v1/messages
+  --models-endpoint https://openrouter.ai/api/v1/models
+  --model anthropic/claude-sonnet-4.5
+  --api-style anthropic_messages
+  --provider anthropic
+
 The model API key is read securely from the terminal; it is never accepted as a
 command-line argument and is never written to GitHub/mailbox logs.
 EOF
@@ -44,6 +56,8 @@ while [[ $# -gt 0 ]]; do
     --endpoint) ENDPOINT="$2"; shift 2 ;;
     --models-endpoint) MODELS_ENDPOINT="$2"; shift 2 ;;
     --model) MODEL="$2"; shift 2 ;;
+    --api-style) API_STYLE="$2"; shift 2 ;;
+    --provider) PROVIDER="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "unknown argument: $1" >&2; usage >&2; exit 2 ;;
   esac
@@ -58,6 +72,14 @@ case "$ENDPOINT" in
   http://*|https://*) ;;
   *) echo "--endpoint must use http(s)" >&2; exit 2 ;;
 esac
+[[ "$API_STYLE" == "openai_chat" || "$API_STYLE" == "anthropic_messages" ]] || {
+  echo "--api-style must be openai_chat or anthropic_messages" >&2
+  exit 2
+}
+[[ -z "$PROVIDER" || "$PROVIDER" =~ ^[A-Za-z0-9][A-Za-z0-9._ -]{0,127}$ ]] || {
+  echo "invalid --provider value" >&2
+  exit 2
+}
 case "$MODELS_ENDPOINT" in
   http://*|https://*) ;;
   *) echo "--models-endpoint must use http(s)" >&2; exit 2 ;;
@@ -151,27 +173,36 @@ fi
 
 echo "selected_profile=$PROFILE"
 echo "selected_model=$MODEL"
+echo "selected_api_style=$API_STYLE"
+echo "selected_provider=${PROVIDER:-<none>}"
 
 echo "[4/6] Install server-owned model profile"
 install -d -m 700 -o "$WORKER_USER" -g "$WORKER_USER" "$PROFILE_DIR"
 TMP_PROFILE="$(mktemp)"
 trap 'rm -f "$TMP_PROFILE"; unset MODEL_API_KEY' EXIT
-MODEL_API_KEY="$MODEL_API_KEY" MODEL="$MODEL" ENDPOINT="$ENDPOINT" python3 - "$TMP_PROFILE" <<'PY'
+MODEL_API_KEY="$MODEL_API_KEY" MODEL="$MODEL" ENDPOINT="$ENDPOINT" API_STYLE="$API_STYLE" PROVIDER="$PROVIDER" python3 - "$TMP_PROFILE" <<'PY'
 import json
 import os
 import sys
 from pathlib import Path
 
+value = {
+    "endpoint": os.environ["ENDPOINT"],
+    "api_key": os.environ["MODEL_API_KEY"],
+    "allowed_models": [os.environ["MODEL"]],
+    "default_model": os.environ["MODEL"],
+    "api_style": os.environ["API_STYLE"],
+}
+provider = os.environ.get("PROVIDER", "")
+if provider:
+    value["provider_pin"] = {
+        "only": [provider],
+        "order": [provider],
+        "allow_fallbacks": False,
+        "require_parameters": True,
+    }
 Path(sys.argv[1]).write_text(
-    json.dumps(
-        {
-            "endpoint": os.environ["ENDPOINT"],
-            "api_key": os.environ["MODEL_API_KEY"],
-            "allowed_models": [os.environ["MODEL"]],
-            "default_model": os.environ["MODEL"],
-        },
-        indent=2,
-    ) + "\n",
+    json.dumps(value, indent=2) + "\n",
     encoding="utf-8",
 )
 PY
@@ -203,7 +234,7 @@ if grep -Eq 'sk-[A-Za-z0-9]+' <<<"$UNIT"; then
   exit 3
 fi
 
-runuser -u "$WORKER_USER" -- python3 - "$PROFILE_DIR/$PROFILE.json" "$MODEL" "$ENDPOINT" "$PROFILE" <<'PY'
+runuser -u "$WORKER_USER" -- python3 - "$PROFILE_DIR/$PROFILE.json" "$MODEL" "$ENDPOINT" "$PROFILE" "$API_STYLE" "$PROVIDER" <<'PY'
 import json
 import stat
 import sys
@@ -213,16 +244,30 @@ path = Path(sys.argv[1])
 expected_model = sys.argv[2]
 expected_endpoint = sys.argv[3]
 expected_profile = sys.argv[4]
+expected_api_style = sys.argv[5]
+expected_provider = sys.argv[6]
 value = json.loads(path.read_text(encoding="utf-8"))
 mode = stat.S_IMODE(path.stat().st_mode)
 assert mode == 0o600, oct(mode)
 assert value["endpoint"] == expected_endpoint
 assert value["default_model"] == expected_model
 assert value["allowed_models"] == [expected_model]
+assert value["api_style"] == expected_api_style
+if expected_provider:
+    assert value["provider_pin"] == {
+        "only": [expected_provider],
+        "order": [expected_provider],
+        "allow_fallbacks": False,
+        "require_parameters": True,
+    }
+else:
+    assert "provider_pin" not in value
 assert isinstance(value["api_key"], str) and value["api_key"]
 print("MODEL PROFILE LOCAL CHECK: PASS")
 print("profile=" + expected_profile)
 print("model=" + expected_model)
+print("api_style=" + expected_api_style)
+print("provider=" + (expected_provider or "<none>"))
 PY
 
 echo "MODEL_HTTP WORKER ROLLOUT: PASS"
