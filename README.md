@@ -344,6 +344,21 @@ The pull worker can optionally execute bounded exact-commit Python/pytest experi
 
 See [Interactive Execution Worker](docs/INTERACTIVE_EXECUTION_WORKER.md).
 
+## Trusted-owner worker upgrade
+
+Upgrade an existing production worker once, without re-entering or replacing
+any model API key:
+
+~~~bash
+cd /home/debian/ai-workspaces/.execution-fabric-bootstrap
+git pull --ff-only
+
+sudo bash deploy/rollout_trusted_owner_worker.sh
+~~~
+
+After this succeeds, new valid model profile files can be added under the
+protected profile directory without reinstalling the worker service.
+
 ## Persistent model-profile authority
 
 Once a worker service is installed with:
