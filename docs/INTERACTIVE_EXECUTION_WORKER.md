@@ -58,6 +58,8 @@ An InteractiveExecutionSpec selects a server-owned runner profile:
 ~~~text
 python
 pytest
+repository_script
+model_http
 ~~~
 
 The worker materializes the exact Git commit from the EF lease, exports tracked
@@ -130,6 +132,21 @@ It creates an ephemeral `.ef-venv` inside the sandbox workspace and installs
 the declared requirements there.
 
 The venv is not returned as an artifact.
+
+## Server-owned model profiles
+
+For `model_http`, the API credential remains in a worker-owned profile file.
+A production worker can be installed with:
+
+~~~text
+--model-profile-dir /home/debian/.config/execution-fabric/model-profiles
+--allow-all-model-profiles
+~~~
+
+This means any **valid local profile file** in that protected directory may be
+selected without another service reinstall. It does not mean arbitrary
+credentials or arbitrary models are accepted: ownership/mode checks and the
+profile's own `allowed_models` restriction remain enforced.
 
 ## Evidence
 
