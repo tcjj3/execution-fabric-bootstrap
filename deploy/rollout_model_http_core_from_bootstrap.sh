@@ -8,12 +8,14 @@ READ_ISSUER="5964402"
 READ_INSTALLATION_ID="186768584"
 READ_APP_KEY="/home/debian/.config/execution-fabric/secrets/github-app.pem"
 PROFILE="openwebui-primary"
+ADDITIONAL_MODEL_PROFILES=()
 
 usage() {
   cat <<'EOF'
 Usage:
   sudo bash deploy/rollout_model_http_core_from_bootstrap.sh \
-    [--model-profile PROFILE]
+    [--model-profile PROFILE] \\
+    [--additional-model-profile PROFILE ...]
 
 This wrapper is safe for both:
 - first Core checkout bootstrap; and
@@ -27,6 +29,7 @@ EOF
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --model-profile) PROFILE="$2"; shift 2 ;;
+    --additional-model-profile) ADDITIONAL_MODEL_PROFILES+=("$2"); shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "unknown argument: $1" >&2; usage >&2; exit 2 ;;
   esac
@@ -37,6 +40,12 @@ done
   echo "invalid model profile name" >&2
   exit 2
 }
+for profile in "${ADDITIONAL_MODEL_PROFILES[@]}"; do
+  [[ "$profile" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || {
+    echo "invalid --additional-model-profile value: $profile" >&2
+    exit 2
+  }
+done
 
 id "$CORE_USER" >/dev/null
 test -d "$BOOTSTRAP" || {
@@ -104,5 +113,11 @@ do
 done
 
 echo "[4/4] Hand off to validated Core rollout"
-exec bash "$WORKDIR/deploy/systemd/rollout_model_http_core.sh" \
+ROLLOUT_ARGS=(
+  bash "$WORKDIR/deploy/systemd/rollout_model_http_core.sh"
   --model-profile "$PROFILE"
+)
+for profile in "${ADDITIONAL_MODEL_PROFILES[@]}"; do
+  ROLLOUT_ARGS+=(--additional-model-profile "$profile")
+done
+exec "${ROLLOUT_ARGS[@]}"

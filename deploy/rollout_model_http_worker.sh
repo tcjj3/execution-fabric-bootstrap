@@ -14,6 +14,8 @@ MODELS_ENDPOINT="http://127.0.0.1:3000/api/models"
 MODEL=""
 API_STYLE="openai_chat"
 PROVIDER=""
+REUSE_KEY_FROM_PROFILE=""
+ADDITIONAL_MODEL_PROFILES=()
 
 usage() {
   cat <<'EOF'
@@ -24,7 +26,9 @@ Usage:
     [--models-endpoint MODELS_URL] \
     [--model MODEL_ID] \\
     [--api-style openai_chat|anthropic_messages] \\
-    [--provider OPENROUTER_PROVIDER]
+    [--provider OPENROUTER_PROVIDER] \\
+    [--reuse-key-from-profile PROFILE] \\
+    [--additional-model-profile PROFILE ...]
 
 Defaults preserve the local Open WebUI profile:
   profile=openwebui-primary
@@ -45,6 +49,11 @@ For a provider-pinned Anthropic Messages fossil lane:
   --api-style anthropic_messages
   --provider anthropic
 
+To create another lane with the same server-owned secret without retyping it:
+  --reuse-key-from-profile openrouter-sonnet45-anthropic
+
+Use --additional-model-profile to keep existing lanes authorized while adding a new one.
+
 The model API key is read securely from the terminal; it is never accepted as a
 command-line argument and is never written to GitHub/mailbox logs.
 EOF
@@ -58,6 +67,8 @@ while [[ $# -gt 0 ]]; do
     --model) MODEL="$2"; shift 2 ;;
     --api-style) API_STYLE="$2"; shift 2 ;;
     --provider) PROVIDER="$2"; shift 2 ;;
+    --reuse-key-from-profile) REUSE_KEY_FROM_PROFILE="$2"; shift 2 ;;
+    --additional-model-profile) ADDITIONAL_MODEL_PROFILES+=("$2"); shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "unknown argument: $1" >&2; usage >&2; exit 2 ;;
   esac
@@ -68,6 +79,18 @@ done
   echo "invalid model profile name" >&2
   exit 2
 }
+if [[ -n "$REUSE_KEY_FROM_PROFILE" ]]; then
+  [[ "$REUSE_KEY_FROM_PROFILE" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || {
+    echo "invalid --reuse-key-from-profile value" >&2
+    exit 2
+  }
+fi
+for profile in "${ADDITIONAL_MODEL_PROFILES[@]}"; do
+  [[ "$profile" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || {
+    echo "invalid --additional-model-profile value: $profile" >&2
+    exit 2
+  }
+done
 case "$ENDPOINT" in
   http://*|https://*) ;;
   *) echo "--endpoint must use http(s)" >&2; exit 2 ;;
@@ -95,9 +118,35 @@ runuser -u "$WORKER_USER" -- git -C "$BOOTSTRAP" pull --ff-only
 WORKER_SHA="$(git -C "$BOOTSTRAP" rev-parse HEAD)"
 echo "WORKER_SHA=$WORKER_SHA"
 
-echo "[2/6] Read model API key without echo"
-read -r -s -p "Model API key: " MODEL_API_KEY
-printf '\n'
+if [[ -n "$REUSE_KEY_FROM_PROFILE" ]]; then
+  echo "[2/6] Reuse model API key from server-owned profile"
+  SOURCE_PROFILE="$PROFILE_DIR/$REUSE_KEY_FROM_PROFILE.json"
+  [[ -f "$SOURCE_PROFILE" ]] || {
+    echo "source model profile not found: $SOURCE_PROFILE" >&2
+    exit 2
+  }
+  SOURCE_MODE="$(stat -c '%a' "$SOURCE_PROFILE")"
+  [[ "$SOURCE_MODE" == "600" || "$SOURCE_MODE" == "400" ]] || {
+    echo "refusing source model profile with unsafe mode $SOURCE_MODE" >&2
+    exit 2
+  }
+  MODEL_API_KEY="$(runuser -u "$WORKER_USER" -- python3 - "$SOURCE_PROFILE" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+value = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+key = value.get("api_key")
+if not isinstance(key, str) or not key:
+    raise SystemExit("source model profile has no api_key")
+sys.stdout.write(key)
+PY
+)"
+else
+  echo "[2/6] Read model API key without echo"
+  read -r -s -p "Model API key: " MODEL_API_KEY
+  printf '\n'
+fi
 [[ -n "$MODEL_API_KEY" ]] || { echo "empty API key" >&2; exit 2; }
 
 echo "[3/6] Verify key and discover accessible models"
@@ -175,6 +224,8 @@ echo "selected_profile=$PROFILE"
 echo "selected_model=$MODEL"
 echo "selected_api_style=$API_STYLE"
 echo "selected_provider=${PROVIDER:-<none>}"
+echo "key_source=${REUSE_KEY_FROM_PROFILE:-terminal}"
+printf "additional_model_profiles=%s\n" "${ADDITIONAL_MODEL_PROFILES[*]:-none}"
 
 echo "[4/6] Install server-owned model profile"
 install -d -m 700 -o "$WORKER_USER" -g "$WORKER_USER" "$PROFILE_DIR"
@@ -211,24 +262,33 @@ install -m 600 -o "$WORKER_USER" -g "$WORKER_USER" \
 unset MODEL_API_KEY
 
 echo "[5/6] Reinstall worker service with model profile authority"
-bash "$BOOTSTRAP/deploy/install_worker_agent.sh" \
-  --user "$WORKER_USER" \
-  --bootstrap-dir "$BOOTSTRAP" \
-  --broker "$BROKER" \
-  --ca-file "$CA_FILE" \
-  --worker-token-file "$TOKEN_FILE" \
-  --dest-root "$DEST_ROOT" \
-  --allow-interactive-exec \
-  --allow-interactive-network \
-  --allow-python-deps \
-  --model-profile-dir "$PROFILE_DIR" \
+INSTALL_ARGS=(
+  bash "$BOOTSTRAP/deploy/install_worker_agent.sh"
+  --user "$WORKER_USER"
+  --bootstrap-dir "$BOOTSTRAP"
+  --broker "$BROKER"
+  --ca-file "$CA_FILE"
+  --worker-token-file "$TOKEN_FILE"
+  --dest-root "$DEST_ROOT"
+  --allow-interactive-exec
+  --allow-interactive-network
+  --allow-python-deps
+  --model-profile-dir "$PROFILE_DIR"
   --allow-model-profile "$PROFILE"
+)
+for profile in "${ADDITIONAL_MODEL_PROFILES[@]}"; do
+  INSTALL_ARGS+=(--allow-model-profile "$profile")
+done
+"${INSTALL_ARGS[@]}"
 
 echo "[6/6] Verify service and profile non-leakage"
 systemctl is-active --quiet execution-fabric-worker-git.service
 UNIT="$(systemctl cat execution-fabric-worker-git.service)"
 grep -F -- "--model-profile-dir $PROFILE_DIR" <<<"$UNIT" >/dev/null
 grep -F -- "--allow-model-profile $PROFILE" <<<"$UNIT" >/dev/null
+for profile in "${ADDITIONAL_MODEL_PROFILES[@]}"; do
+  grep -F -- "--allow-model-profile $profile" <<<"$UNIT" >/dev/null
+done
 if grep -Eq 'sk-[A-Za-z0-9]+' <<<"$UNIT"; then
   echo "refusing deployment: API key leaked into systemd unit" >&2
   exit 3
@@ -274,3 +334,4 @@ echo "MODEL_HTTP WORKER ROLLOUT: PASS"
 echo "worker_sha=$WORKER_SHA"
 echo "profile=$PROFILE"
 echo "model=$MODEL"
+printf "allowed_model_profiles=%s\n" "$PROFILE ${ADDITIONAL_MODEL_PROFILES[*]:-}"
