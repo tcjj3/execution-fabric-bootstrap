@@ -30,6 +30,7 @@ ALLOW_INTERACTIVE_NETWORK=0
 ALLOW_PYTHON_DEPS=0
 MODEL_PROFILE_DIR=""
 ALLOW_MODEL_PROFILES=()
+ALLOW_ALL_MODEL_PROFILES=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -48,6 +49,7 @@ while [[ $# -gt 0 ]]; do
     --allow-python-deps) ALLOW_PYTHON_DEPS=1; shift ;;
     --model-profile-dir) MODEL_PROFILE_DIR="$2"; shift 2 ;;
     --allow-model-profile) ALLOW_MODEL_PROFILES+=("$2"); shift 2 ;;
+    --allow-all-model-profiles) ALLOW_ALL_MODEL_PROFILES=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "unknown argument: $1" >&2; usage >&2; exit 2 ;;
   esac
@@ -81,7 +83,7 @@ if [[ "$ALLOW_INTERACTIVE_NETWORK" -eq 1 || "$ALLOW_PYTHON_DEPS" -eq 1 ]]; then
   }
 fi
 
-if [[ ${#ALLOW_MODEL_PROFILES[@]} -gt 0 ]]; then
+if [[ ${#ALLOW_MODEL_PROFILES[@]} -gt 0 || "$ALLOW_ALL_MODEL_PROFILES" -eq 1 ]]; then
   [[ "$ALLOW_INTERACTIVE_EXEC" -eq 1 && "$ALLOW_INTERACTIVE_NETWORK" -eq 1 ]] || {
     echo "model profiles require --allow-interactive-exec and --allow-interactive-network" >&2
     exit 2
@@ -116,11 +118,12 @@ EXTRA_AGENT_ARGS=""
 [[ "$ALLOW_INTERACTIVE_EXEC" -eq 1 ]] && EXTRA_AGENT_ARGS+=" --allow-interactive-exec"
 [[ "$ALLOW_INTERACTIVE_NETWORK" -eq 1 ]] && EXTRA_AGENT_ARGS+=" --allow-interactive-network"
 [[ "$ALLOW_PYTHON_DEPS" -eq 1 ]] && EXTRA_AGENT_ARGS+=" --allow-python-deps"
-if [[ ${#ALLOW_MODEL_PROFILES[@]} -gt 0 ]]; then
+if [[ ${#ALLOW_MODEL_PROFILES[@]} -gt 0 || "$ALLOW_ALL_MODEL_PROFILES" -eq 1 ]]; then
   EXTRA_AGENT_ARGS+=" --model-profile-dir $MODEL_PROFILE_DIR"
   for profile in "${ALLOW_MODEL_PROFILES[@]}"; do
     EXTRA_AGENT_ARGS+=" --allow-model-profile $profile"
   done
+  [[ "$ALLOW_ALL_MODEL_PROFILES" -eq 1 ]] && EXTRA_AGENT_ARGS+=" --allow-all-model-profiles"
 fi
 
 cat > "$TMP" <<EOF
@@ -176,3 +179,4 @@ echo "interactive_network_enabled=$ALLOW_INTERACTIVE_NETWORK"
 echo "python_deps_enabled=$ALLOW_PYTHON_DEPS"
 echo "model_profile_dir=${MODEL_PROFILE_DIR:-none}"
 printf "allowed_model_profiles=%s\n" "${ALLOW_MODEL_PROFILES[*]:-none}"
+echo "allow_all_model_profiles=$ALLOW_ALL_MODEL_PROFILES"
