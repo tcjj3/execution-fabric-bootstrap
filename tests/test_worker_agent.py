@@ -441,6 +441,41 @@ class WorkerAgentTests(unittest.TestCase):
         completed.assert_called_once()
 
 
+    def test_model_profile_allow_all_accepts_valid_local_profile(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            profile = root / "openrouter-new-model.json"
+            profile.write_text(
+                json.dumps(
+                    {
+                        "endpoint": "https://openrouter.ai/api/v1/chat/completions",
+                        "api_key": "sk-test-secret",
+                        "allowed_models": ["demo-model"],
+                        "default_model": "demo-model",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            profile.chmod(0o600)
+            args = argparse.Namespace(
+                model_profile_dir=root,
+                allow_model_profile=[],
+                allow_all_model_profiles=True,
+            )
+            loaded = worker_agent._load_model_profile(
+                args, "openrouter-new-model"
+            )
+            self.assertEqual(loaded["default_model"], "demo-model")
+
+            profile.chmod(0o644)
+            with self.assertRaisesRegex(
+                worker_agent.WorkerAgentError, "permissions"
+            ):
+                worker_agent._load_model_profile(
+                    args, "openrouter-new-model"
+                )
+
+
 if __name__ == "__main__":
     unittest.main()
 
