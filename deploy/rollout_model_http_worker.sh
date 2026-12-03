@@ -222,13 +222,13 @@ bash "$BOOTSTRAP/deploy/install_worker_agent.sh" \
   --allow-interactive-network \
   --allow-python-deps \
   --model-profile-dir "$PROFILE_DIR" \
-  --allow-model-profile "$PROFILE"
+  --allow-all-model-profiles
 
 echo "[6/6] Verify service and profile non-leakage"
 systemctl is-active --quiet execution-fabric-worker-git.service
 UNIT="$(systemctl cat execution-fabric-worker-git.service)"
 grep -F -- "--model-profile-dir $PROFILE_DIR" <<<"$UNIT" >/dev/null
-grep -F -- "--allow-model-profile $PROFILE" <<<"$UNIT" >/dev/null
+grep -F -- "--allow-all-model-profiles" <<<"$UNIT" >/dev/null
 if grep -Eq 'sk-[A-Za-z0-9]+' <<<"$UNIT"; then
   echo "refusing deployment: API key leaked into systemd unit" >&2
   exit 3
@@ -274,3 +274,4 @@ echo "MODEL_HTTP WORKER ROLLOUT: PASS"
 echo "worker_sha=$WORKER_SHA"
 echo "profile=$PROFILE"
 echo "model=$MODEL"
+echo "model_profile_authority=all-valid-local-profiles"
