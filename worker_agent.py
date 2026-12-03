@@ -19,6 +19,7 @@ import urllib.request
 from pathlib import Path, PurePosixPath
 
 import worker_git
+from model_proxy import LeaseModelProxy
 
 
 class WorkerAgentError(RuntimeError):
@@ -420,9 +421,19 @@ def _validate_interactive_spec(lease: dict, repository: str, revision: str) -> d
                 "model_http does not accept request environment values"
             )
     elif model_profile not in {None, ""}:
-        raise WorkerAgentError(
-            "model_profile is only valid with runner_profile=model_http"
-        )
+        if (
+            not isinstance(model_profile, str)
+            or not _MODEL_PROFILE_RE.fullmatch(model_profile)
+        ):
+            raise WorkerAgentError("model_profile must be canonical")
+        if runner not in {"python", "pytest"}:
+            raise WorkerAgentError(
+                "model_profile proxy is only valid with runner_profile=python or pytest"
+            )
+        if network_mode != "system_default":
+            raise WorkerAgentError(
+                "model_profile proxy requires network_mode=system_default"
+            )
     spec["model_profile"] = None if model_profile in {None, ""} else str(model_profile)
 
     artifacts = spec.get("artifacts") or []
@@ -1462,15 +1473,42 @@ def _execute_interactive(
                 *spec["args"],
             ]
 
-        returncode, timed_out, stdout, stderr = _run_sandbox(
-            bwrap=bwrap,
-            workspace=workspace,
-            cwd=spec["cwd"],
-            argv=argv,
-            environment=spec["environment"],
-            network_enabled=network_enabled,
-            timeout_seconds=spec["timeout_seconds"],
-        )
+        model_proxy_profile = spec.get("model_profile")
+        if model_proxy_profile is not None:
+            profile = _load_model_profile(args, model_proxy_profile)
+            with LeaseModelProxy(
+                profile,
+                timeout_seconds=spec["timeout_seconds"],
+            ) as model_proxy:
+                runtime_environment = dict(spec["environment"])
+                runtime_environment.update(
+                    {
+                        "EF_MODEL_PROXY_BASE_URL": model_proxy.base_url,
+                        "EF_MODEL_PROXY_API_KEY": model_proxy.api_key,
+                        "EF_MODEL_PROXY_PROFILE": model_proxy_profile,
+                    }
+                )
+                returncode, timed_out, stdout, stderr = _run_sandbox(
+                    bwrap=bwrap,
+                    workspace=workspace,
+                    cwd=spec["cwd"],
+                    argv=argv,
+                    environment=runtime_environment,
+                    network_enabled=network_enabled,
+                    timeout_seconds=spec["timeout_seconds"],
+                )
+                stdout = model_proxy.redact(stdout)
+                stderr = model_proxy.redact(stderr)
+        else:
+            returncode, timed_out, stdout, stderr = _run_sandbox(
+                bwrap=bwrap,
+                workspace=workspace,
+                cwd=spec["cwd"],
+                argv=argv,
+                environment=spec["environment"],
+                network_enabled=network_enabled,
+                timeout_seconds=spec["timeout_seconds"],
+            )
 
         cap = spec["max_output_chars"]
         status = (
@@ -1497,6 +1535,8 @@ def _execute_interactive(
                 "platform": platform.platform(),
                 "sandbox": "bubblewrap",
                 "dependency_install": spec["requirements_path"] is not None,
+                "model_proxy": model_proxy_profile is not None,
+                "model_profile": model_proxy_profile,
             },
             "evidence_sha256": None,
             "error": None,
