@@ -14,6 +14,8 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path, PurePosixPath
 
 import worker_git
@@ -27,6 +29,7 @@ _EXEC_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _HEX_RE = re.compile(r"^[0-9a-fA-F]+$")
 _ENV_KEY_RE = re.compile(r"^[A-Z_][A-Z0-9_]{0,63}$")
+_MODEL_PROFILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
 def claim(
@@ -364,7 +367,7 @@ def _validate_interactive_spec(lease: dict, repository: str, revision: str) -> d
             "interactive execution requires exact source commit matching lease revision"
         )
     runner = spec.get("runner_profile")
-    if runner not in {"python", "pytest", "repository_script"}:
+    if runner not in {"python", "pytest", "repository_script", "model_http"}:
         raise WorkerAgentError("unsupported interactive runner_profile")
     spec["entrypoint"] = _relative_path(
         str(spec.get("entrypoint") or ""),
@@ -389,13 +392,38 @@ def _validate_interactive_spec(lease: dict, repository: str, revision: str) -> d
 
     requirements = spec.get("requirements_path")
     if requirements not in {None, ""}:
-        if runner == "repository_script":
+        if runner in {"repository_script", "model_http"}:
             raise WorkerAgentError(
-                "repository_script does not accept requirements_path"
+                f"{runner} does not accept requirements_path"
             )
         spec["requirements_path"] = _relative_path(str(requirements))
     else:
         spec["requirements_path"] = None
+
+    model_profile = spec.get("model_profile")
+    if runner == "model_http":
+        if (
+            not isinstance(model_profile, str)
+            or not _MODEL_PROFILE_RE.fullmatch(model_profile)
+        ):
+            raise WorkerAgentError(
+                "model_http requires a canonical model_profile"
+            )
+        if network_mode != "system_default":
+            raise WorkerAgentError(
+                "model_http requires network_mode=system_default"
+            )
+        if spec["args"]:
+            raise WorkerAgentError("model_http does not accept args")
+        if spec.get("environment"):
+            raise WorkerAgentError(
+                "model_http does not accept request environment values"
+            )
+    elif model_profile not in {None, ""}:
+        raise WorkerAgentError(
+            "model_profile is only valid with runner_profile=model_http"
+        )
+    spec["model_profile"] = None if model_profile in {None, ""} else str(model_profile)
 
     artifacts = spec.get("artifacts") or []
     if not isinstance(artifacts, list) or len(artifacts) > 64:
@@ -698,6 +726,247 @@ def _prepare_python_runtime(
     return "/workspace/.ef-venv/bin/python"
 
 
+
+def _load_model_profile(args: argparse.Namespace, name: str) -> dict:
+    if not _MODEL_PROFILE_RE.fullmatch(name):
+        raise WorkerAgentError("invalid model profile name")
+    allowed = set(getattr(args, "allow_model_profile", None) or [])
+    if name not in allowed:
+        raise WorkerAgentError("model profile is not allowed on this worker")
+    root = getattr(args, "model_profile_dir", None)
+    if root is None:
+        raise WorkerAgentError("model profile directory is not configured")
+    root = Path(root).expanduser().resolve(strict=True)
+    path = root / f"{name}.json"
+    if path.is_symlink():
+        raise WorkerAgentError("model profile must not be a symlink")
+    resolved = path.resolve(strict=True)
+    if resolved.parent != root:
+        raise WorkerAgentError("model profile escaped configured directory")
+    st = resolved.stat()
+    if st.st_uid != os.geteuid():
+        raise WorkerAgentError("model profile must be owned by the worker user")
+    mode = st.st_mode & 0o777
+    if mode not in {0o400, 0o600}:
+        raise WorkerAgentError("model profile permissions must be 0400 or 0600")
+    try:
+        value = json.loads(resolved.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise WorkerAgentError("unable to load model profile") from exc
+    if not isinstance(value, dict):
+        raise WorkerAgentError("model profile must be a JSON object")
+    endpoint = value.get("endpoint")
+    api_key = value.get("api_key")
+    allowed_models = value.get("allowed_models")
+    default_model = value.get("default_model")
+    if not isinstance(endpoint, str) or not endpoint.startswith(("http://", "https://")):
+        raise WorkerAgentError("model profile endpoint must use http(s)")
+    if not isinstance(api_key, str) or not api_key:
+        raise WorkerAgentError("model profile api_key is missing")
+    if (
+        not isinstance(allowed_models, list)
+        or not allowed_models
+        or any(not isinstance(item, str) or not item for item in allowed_models)
+    ):
+        raise WorkerAgentError("model profile allowed_models must be a non-empty string list")
+    if default_model is not None and default_model not in allowed_models:
+        raise WorkerAgentError("model profile default_model is not allowed")
+    return {
+        "endpoint": endpoint,
+        "api_key": api_key,
+        "allowed_models": list(dict.fromkeys(allowed_models)),
+        "default_model": default_model,
+    }
+
+
+def _load_model_request(workspace: Path, spec: dict, profile: dict) -> dict:
+    path = workspace / spec["entrypoint"]
+    if not path.is_file() or path.is_symlink():
+        raise WorkerAgentError("model_http entrypoint must be a tracked JSON file")
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise WorkerAgentError("model_http request file is invalid JSON") from exc
+    if not isinstance(value, dict) or value.get("schema_version") != 1:
+        raise WorkerAgentError("model_http request schema_version must be 1")
+    messages = value.get("messages")
+    if not isinstance(messages, list) or not messages or len(messages) > 128:
+        raise WorkerAgentError("model_http messages must contain 1..128 entries")
+    clean_messages = []
+    total_chars = 0
+    for item in messages:
+        if not isinstance(item, dict):
+            raise WorkerAgentError("model_http message must be an object")
+        role = item.get("role")
+        content = item.get("content")
+        if role not in {"system", "user", "assistant"}:
+            raise WorkerAgentError("model_http message role is invalid")
+        if not isinstance(content, str):
+            raise WorkerAgentError("model_http message content must be a string")
+        total_chars += len(content)
+        if total_chars > 1000000:
+            raise WorkerAgentError("model_http messages exceed 1000000 characters")
+        clean_messages.append({"role": role, "content": content})
+
+    model = value.get("model") or profile.get("default_model")
+    if not isinstance(model, str) or model not in profile["allowed_models"]:
+        raise WorkerAgentError("requested model is not allowed by model profile")
+
+    parameters = value.get("parameters") or {}
+    if not isinstance(parameters, dict):
+        raise WorkerAgentError("model_http parameters must be an object")
+    allowed_parameter_keys = {
+        "temperature",
+        "top_p",
+        "max_tokens",
+        "seed",
+        "stop",
+    }
+    unknown = set(parameters) - allowed_parameter_keys
+    if unknown:
+        raise WorkerAgentError(
+            "unsupported model_http parameters: " + ", ".join(sorted(unknown))
+        )
+    return {
+        "model": model,
+        "messages": clean_messages,
+        "parameters": parameters,
+    }
+
+
+def _execute_model_http(
+    *,
+    args: argparse.Namespace,
+    spec: dict,
+    workspace: Path,
+    repository: str,
+    commit: str,
+) -> dict:
+    profile_name = spec["model_profile"]
+    profile = _load_model_profile(args, profile_name)
+    request_value = _load_model_request(workspace, spec, profile)
+    body = {
+        "model": request_value["model"],
+        "messages": request_value["messages"],
+        "stream": False,
+        **request_value["parameters"],
+    }
+    canonical_request = json.dumps(
+        body,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        profile["endpoint"],
+        data=canonical_request,
+        headers={
+            "Authorization": f"Bearer {profile['api_key']}",
+            "Content-Type": "application/json",
+            "User-Agent": "execution-fabric-model-http/0.1",
+        },
+        method="POST",
+    )
+
+    started = time.monotonic()
+    http_status = None
+    raw = b""
+    error_text = None
+    timed_out = False
+    try:
+        with urllib.request.urlopen(req, timeout=spec["timeout_seconds"]) as resp:
+            http_status = int(resp.status)
+            raw = resp.read(4 * 1024 * 1024 + 1)
+            if len(raw) > 4 * 1024 * 1024:
+                raise WorkerAgentError("model_http response exceeds 4 MiB")
+    except urllib.error.HTTPError as exc:
+        http_status = int(exc.code)
+        raw = exc.read(65536)
+        error_text = f"model endpoint returned HTTP {http_status}"
+    except (TimeoutError, OSError) as exc:
+        timed_out = isinstance(exc, TimeoutError) or "timed out" in str(exc).lower()
+        error_text = "model endpoint timed out" if timed_out else "model endpoint request failed"
+
+    latency_ms = int((time.monotonic() - started) * 1000)
+    parsed = None
+    assistant_text = None
+    if raw:
+        try:
+            parsed = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            if error_text is None:
+                error_text = "model endpoint returned non-JSON response"
+    if isinstance(parsed, dict):
+        try:
+            assistant_text = parsed["choices"][0]["message"]["content"]
+        except (KeyError, IndexError, TypeError):
+            if error_text is None:
+                error_text = "model endpoint response has no assistant message"
+
+    success = (
+        error_text is None
+        and http_status is not None
+        and 200 <= http_status < 300
+        and isinstance(assistant_text, str)
+    )
+    result = {
+        "protocol_version": "0.1",
+        "model_profile": profile_name,
+        "model": request_value["model"],
+        "request_sha256": hashlib.sha256(canonical_request).hexdigest(),
+        "http_status": http_status,
+        "latency_ms": latency_ms,
+        "assistant_text": assistant_text,
+        "response": parsed,
+        "error": error_text,
+    }
+    output = workspace / "output"
+    output.mkdir(parents=True, exist_ok=True)
+    (output / "model-http-result.json").write_text(
+        json.dumps(result, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    cap = spec["max_output_chars"]
+    stdout = (
+        f"MODEL HTTP: {'PASS' if success else 'FAIL'}\n"
+        f"profile={profile_name}\n"
+        f"model={request_value['model']}\n"
+        f"http_status={http_status}\n"
+        f"latency_ms={latency_ms}\n"
+    )
+    stderr = "" if success else (error_text or "model_http failed")
+    receipt = {
+        "protocol_version": "0.1",
+        "execution_id": spec["execution_id"],
+        "status": (
+            "timed_out" if timed_out else ("succeeded" if success else "failed")
+        ),
+        "source_repository": repository,
+        "source_commit": commit.lower(),
+        "runner_profile": "model_http",
+        "network_mode": spec["network_mode"],
+        "returncode": 0 if success else 1,
+        "timed_out": timed_out,
+        "stdout": stdout[-cap:],
+        "stderr": stderr[-cap:],
+        "output_truncated": len(stdout) > cap or len(stderr) > cap,
+        "artifacts": _collect_artifacts(workspace, spec),
+        "environment": {
+            "worker_python": sys.version.split()[0],
+            "platform": platform.platform(),
+            "sandbox": "server-owned-model-http",
+            "dependency_install": False,
+            "model_profile": profile_name,
+            "model": request_value["model"],
+        },
+        "evidence_sha256": None,
+        "error": None,
+    }
+    receipt["evidence_sha256"] = _interactive_receipt_hash(receipt)
+    return receipt
+
+
 def _collect_artifacts(workspace: Path, spec: dict) -> list[dict]:
     records: list[dict] = []
     seen: set[Path] = set()
@@ -810,6 +1079,18 @@ def _execute_interactive(
                 raise WorkerAgentError(
                     "interactive repository_script entrypoint is not executable"
                 )
+        if spec["runner_profile"] == "model_http":
+            if not entrypoint.is_file():
+                raise WorkerAgentError(
+                    "interactive model_http entrypoint is missing"
+                )
+            return _execute_model_http(
+                args=args,
+                spec=spec,
+                workspace=workspace,
+                repository=repository,
+                commit=commit,
+            )
 
         if spec["runner_profile"] in {"python", "pytest"}:
             python = _prepare_python_runtime(
@@ -1055,6 +1336,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--exec-spool-root",
         type=Path,
         help="parent for ephemeral interactive execution workspaces",
+    )
+    parser.add_argument(
+        "--model-profile-dir",
+        type=Path,
+        help="server-owned directory containing <profile>.json model credentials",
+    )
+    parser.add_argument(
+        "--allow-model-profile",
+        action="append",
+        default=[],
+        help="allow one named server-owned model profile; repeatable",
     )
     return parser.parse_args(argv)
 
